@@ -40,6 +40,16 @@
             "command": "ccteam hook post"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ccteam hook wait",
+            "asyncRewake": true,
+            "timeout": 604800
+          }
+        ]
       }
     ],
     "Stop": [

@@ -203,7 +203,8 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
         Give a `topic` to reach every session subscribed to it; without one
         it goes to 'project', which all sessions subscribe to. Give `to`, a
         node_id from `peers` or from a refused edit, to reach one session;
-        an ID it had before reconnecting works too. To answer a message give
+        an ID it had before reconnecting works too, and if it is gone, the
+        session now open in its project on its machine gets the message. To answer a message give
         its ID as `reply_to`: the answer goes only to its sender. `project` is the directory of another project some
         session has open, to send there instead.
 

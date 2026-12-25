@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.11.5 — Messages between sessions
+
+Continues after 0.11.4 was installed. Sessions already open need
+`/reload-plugins`, because the hooks changed.
+
+- A session busy with a long turn hears every message as it comes. It heard
+  the first, and the rest only when the turn ended or it edited a file.
+- A session that has just reconnected is no longer reported as both reached
+  and not reached.
+
+## 0.11.4 — Messages between sessions
+
+Continues after 0.11.3 was installed.
+
+- What is sent to a session that is gone reaches the one now open in the same
+  project on the same machine, which is told who it was meant for. Starting a
+  new conversation instead of continuing the old one lost the replies to
+  earlier questions. With several sessions open there, the sender chooses.
+
 ## 0.11.3 — Messages between sessions
 
 Continues after 0.11.2 was installed.

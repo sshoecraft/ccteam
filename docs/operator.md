@@ -65,7 +65,7 @@ The plugin wires:
 - MCP server `ccteam` (stdio, `ccteam-mcp`)
 - PreToolUse hook on `Edit|Write|NotebookEdit|MultiEdit` → `ccteam hook pre`
 - PostToolUse hook on the same matchers → `ccteam hook post`
-- SessionStart and Stop hooks → `ccteam hook wait`, in the background, for
+- SessionStart, PostToolUse (any tool) and Stop hooks → `ccteam hook wait`, in the background, for
   messages from other sessions
 
 `ccteam-mcp` and `ccteam` must be on the `PATH` Claude Code runs with; the

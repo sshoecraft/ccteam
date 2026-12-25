@@ -1,6 +1,6 @@
 {
   "name": "ccteam",
-  "version": "0.11.3",
+  "version": "0.11.5",
   "description": "Coordination layer for multiple Claude Code instances editing the same project: discovery, distributed locks, and edit propagation over NATS JetStream.",
   "author": {
     "name": "Steve Shoecraft",

@@ -69,12 +69,39 @@ def test_reply_and_message_follow_a_session_that_reconnected(make_session) -> No
     a = make_session(continues=a)
     a.wait_for_peers(1)
     new = node_id(a)
+    at_once = call(b, "publish everyone")
+    assert at_once["not_listening"] == [new] and at_once["not_reached"] == []
     assert new != old and new.rsplit("-", 1)[0] == old.rsplit("-", 1)[0]
     time.sleep(3)  # b has heard of it; the old one has not timed out yet
     for args in (f"answer --reply-to {sent['id']}", f"direct --to {old}"):
         result = call(b, f"publish {args}")
         assert result["not_listening"] == [new], result
     assert {"answer", "direct"} <= set(texts(a))
+
+
+def test_new_session_gets_what_was_meant_for_the_one_before_it(make_session) -> None:  # noqa: F811
+    a, b = make_session(), make_session()
+    a.wait_for_peers(1), b.wait_for_peers(1)
+    old = node_id(a)
+    sent = call(a, "publish question --wants-reply")
+    a.close()
+    time.sleep(9)  # gone, also for b
+    code, _, err = b.run(f"publish early --reply-to {sent['id']}")
+    assert code == 1 and "is not connected" in err
+
+    a = make_session()  # a new conversation, not a continued one
+    a.wait_for_peers(1)
+    time.sleep(3)
+    for args in (f"answer --reply-to {sent['id']}", f"direct --to {old}"):
+        result = call(b, f"publish {args}")
+        assert result["not_listening"] == [node_id(a)] and old in result["redirected"]
+    code, _, err = a.run("hook wait")
+    assert code == 2 and "answer" in err and f"meant for session {old}, which is gone" in err
+
+    c = make_session()
+    c.wait_for_peers(2), b.wait_for_peers(2)
+    code, _, err = b.run(f"publish which --reply-to {sent['id']}")
+    assert code == 1 and "choose one" in err and node_id(a) in err and node_id(c) in err
 
 
 def test_reply_finds_a_visitor_that_reconnected_in_its_own_project(make_session) -> None:  # noqa: F811
@@ -90,10 +117,19 @@ def test_reply_finds_a_visitor_that_reconnected_in_its_own_project(make_session)
     assert result["not_listening"] == [node_id(visitor)], result
     assert "answer" in texts(visitor)
 
+    # Nor does its place go to whoever else is in b's project.
+    bystander = make_session()
     visitor.close()
     time.sleep(9)
     code, _, err = b.run(f"publish again --reply-to {sent['id']}")
     assert code == 1 and "is not connected" in err
+    assert "again" not in texts(bystander)
+
+    visitor = make_session("elsewhere")
+    visitor.wait_for_peers(0)
+    time.sleep(3)
+    result = call(b, f"publish later --reply-to {sent['id']}")
+    assert result["not_listening"] == [node_id(visitor)]
 
 
 def test_session_without_the_waiting_hook_hears_when_it_edits(make_session) -> None:  # noqa: F811

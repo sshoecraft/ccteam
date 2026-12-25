@@ -90,6 +90,12 @@ def describe(message: dict) -> str:
         f"ccteam message {message['id']} {about}, from session {message['sender']} "
         f"on {message['host']}, project {message['project']}, at {when}.",
     ]
+    if message.get("meant_for"):
+        lines.append(
+            f"It was meant for session {str(message['meant_for'])[:100]}, which is gone. You "
+            "get it as the session now open in the same project on the same machine; it may "
+            "refer to things only that session knows."
+        )
     if message["reply_to"]:
         lines.append(f"It replies to message {message['reply_to']}. No reply is needed.")
     elif message["wants_reply"]:
@@ -147,6 +153,7 @@ class Board:
                 "put the content in a file and name the file"
             )
         node = self.node
+        meant_for = ""
         if project is not None:
             node = await self.node_in(project)
         if reply_to is not None:
@@ -164,6 +171,9 @@ class Board:
             if topic is not None:
                 raise MessageError("give a topic or a session, not both")
             target = self.member(node, to)
+            if target is None and not to.startswith("~"):
+                target = self.successor(node, to)
+                meant_for = to if target is not None else ""
             if target is None:
                 raise MessageError(
                     f"no session {to} in {node.root}; "
@@ -187,6 +197,7 @@ class Board:
         # Where to find us when we are not in the recipient's project any
         # more. Only a hint, checked before use, so it is not signed.
         message["home"] = str(self.node.root)
+        message["meant_for"] = meant_for  # the session `to` stands in for
         self.entries[message["id"]] = Entry(message, False, node)
         self.trim()
         outcomes = await asyncio.gather(*(self.send_to(node, t, message) for t in targets))
@@ -196,6 +207,15 @@ class Board:
         }
         for target, outcome in zip(targets, outcomes):
             result[outcome].append(target)
+        # A session that reconnected is listed twice until the old ID times out.
+        reached = {cluster.session_of(t) for t, o in zip(targets, outcomes) if o != "not_reached"}
+        result["not_reached"] = [
+            t for t in result["not_reached"] if cluster.session_of(t) not in reached
+        ]
+        if meant_for:
+            result["redirected"] = (
+                f"session {meant_for} is gone; sent to {to}, now open in its project on its machine"
+            )
         if result["not_listening"]:
             result["note"] = (
                 "Sessions under not_listening have the message, but their Claude is not "
@@ -206,18 +226,38 @@ class Board:
 
     def member(self, node: "Node", session: str) -> str | None:
         """The current node ID of a session, given any it has had."""
-        peers = [
+        return self.latest(
             p for node_id, p in node.discovery.peers.items()
             if cluster.session_of(node_id) == cluster.session_of(session)
-            and p.announce.dlm_port
-        ]
-        if not peers:
-            return None
+        )
+
+    def successor(self, node: "Node", session: str) -> str | None:
+        """The session now open where ``session`` was: in the project of
+        ``node``, on the same machine. People often start a new conversation
+        to carry on the work of the last one.
+        """
+        machine = cluster.session_of(session).rsplit("-", 1)[0]
+        found: dict[str, list] = {}
+        for node_id, peer in node.discovery.peers.items():
+            here = cluster.session_of(node_id)
+            # A guest ("~") works in another project.
+            if here.rsplit("-", 1)[0] == machine and not node_id.startswith("~"):
+                found.setdefault(here, []).append(peer)
+        if len(found) > 1:
+            raise MessageError(
+                f"session {session} is gone, and several are open in {node.root} on its "
+                f"machine; choose one: {sorted(self.latest(p) for p in found.values())}"
+            )
+        return self.latest(p for peers in found.values() for p in peers)
+
+    @staticmethod
+    def latest(peers) -> str | None:
         # The one before a reconnect lingers for a few seconds.
-        return max(peers, key=lambda p: p.first_seen).announce.node_id
+        found = [p for p in peers if p.announce.dlm_port]
+        return max(found, key=lambda p: p.first_seen).announce.node_id if found else None
 
     async def find(self, message: dict, arrived: "Node") -> tuple["Node", str]:
-        """Where the sender of ``message`` can be reached now.
+        """Where to send a reply to ``message``: a node, and who to address.
 
         A session visits another project to send there, and that visit ends
         when it reconnects. It is then only to be found in its own project.
@@ -226,17 +266,19 @@ class Board:
         for node in (arrived, self.node, *self.node.guests.values()):
             if self.member(node, sender) is not None:
                 return node, sender
+        home = None if sender.startswith("~") else arrived
         for folder in (str(message.get("home") or ""), self.node.root.parent / message["project"]):
-            if folder and Path(folder).is_absolute():
+            if home is None and folder and Path(folder).is_absolute():
                 try:
-                    node = await self.node_in(str(folder))
+                    home = await self.node_in(str(folder))
                 except MessageError:
                     continue
-                if self.member(node, sender) is not None:
-                    return node, sender
-        raise MessageError(
-            f"session {sender} is not connected; it worked in project {message['project']}"
-        )
+        if home is None or not (self.member(home, sender) or self.successor(home, sender)):
+            raise MessageError(
+                f"session {sender} is not connected, and no other is open in its "
+                f"project {message['project']} on that machine"
+            )
+        return home, sender.lstrip("~")
 
     async def node_in(self, project: str) -> "Node":
         folder = Path(project).expanduser().resolve()

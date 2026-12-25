@@ -24,8 +24,17 @@ never passed on.
 starts, so that locks of the previous one are dropped. What precedes it comes
 from Claude Code's session ID, which stays the same when the server is
 reconnected and when the session is closed and continued. A message to any ID
-a session has had reaches it. A reply to a session that is no longer in the
-project it wrote from is sent in that session's own project.
+a session has had reaches it.
+
+When that session is gone, the message goes to the one now open in the same
+project on the same machine, because people often carry on in a new
+conversation. It is told who the message was meant for. If several are open
+there, the sender has to choose. Session names were considered for this and
+rejected: most sessions have none, and Claude Code offers no documented way
+to read them.
+
+A session can write from outside its own project. A reply that no longer finds
+it there is sent in its own project.
 
 **Replies.** A reply goes only to the sender of the message it answers, and
 never asks for a reply itself. Otherwise one message to five sessions could
@@ -41,13 +50,15 @@ user's authority, made sessions refuse harmless requests.
 
 ## Waking a session
 
-`ccteam hook wait` runs in the background from the SessionStart and Stop
-hooks with `asyncRewake`. It asks the session's server for messages and stays
+`ccteam hook wait` runs in the background from the SessionStart, PostToolUse
+and Stop hooks with `asyncRewake`. It asks the session's server for messages and stays
 connected until there are some, then exits with code 2, on which Claude Code
-hands its output to Claude, starting a turn if the session is idle. That turn
-ends with a Stop, which starts the next wait. A new wait replaces an older
-one. A message that arrives during a turn when nothing is waiting is
-delivered when the turn ends.
+hands its output to Claude, starting a turn if the session is idle. A wait
+ends with the messages it hands over, so the next tool call, or else the end
+of the turn, starts another. A new wait replaces an older one. Without the
+start after tool calls, a session in a long turn heard one message and then
+nothing until the turn ended. It costs about 0.15 s of processor time per
+tool call, in the background, so Claude is not held up.
 
 Claude Code loads hooks when a session opens or on `/reload-plugins`, not when
 the MCP server is reconnected. A session opened before the plugin had this
@@ -58,7 +69,8 @@ hook that runs after an edit, which such a session does have, hands over what
 is waiting and tells the user to run `/reload-plugins`.
 
 A headless run (`claude -p`) does not exit while such a hook is running. There
-the hook only looks for messages at the end of a turn and never waits.
+the hook only looks for messages, after a tool call and at the end of a turn,
+and never waits.
 
 Claude Code's channels do the same job, but a plugin that is not on
 Anthropic's list needs a command line flag at every start.
