@@ -18,14 +18,39 @@ outage cannot disable coordination because there is no NATS in the path.
 
 `dlm_backend` (`CCTEAM_DLM_BACKEND`): `auto` | `nats` | `p2p`.
 
-- `auto` (default): resolves to `p2p` when `shared_filesystem`
-  (`CCTEAM_SHARED`) is true, else `nats`.
+- `auto` (default): `p2p`, unless a NATS URL is configured.
 - `p2p`: force the broker-free backend.
 - `nats`: force the broker backend (replication + KV locks).
 
 `dlm_port` (`CCTEAM_DLM_PORT`): TCP listener port for the p2p backend.
-`0` (default) lets the OS pick an ephemeral port, which is advertised to
+`0` (default) lets the OS pick an ephemeral port. Any other value is the
+first of 64 ports to try, because each session on a machine needs its own
+listener; a firewall must allow the range. The port in use is advertised to
 peers via discovery.
+
+## Who coordinates with whom
+
+Nothing is configured. The cluster ID hashes the project directory's name and
+its inode number, and announcements are matched on it. A network filesystem
+gives every client the server's inode number, so sessions on the same files
+agree whatever machine they are on; a separate copy has another number. A
+setting for this was tried and dropped: forgetting it meant no locking, with
+nothing to show for it but a message about NATS.
+
+Sessions in a same-named project with another inode number are reported as
+`other_copies`. If a filesystem does not present the same numbers everywhere,
+that is where it shows, and `cluster_name_override` joins them.
+
+A file can lie in a project other than the session's own, or in several when
+projects are nested. The session locks it in every one of them that some
+session has open, which it knows from their announcements: it compares the
+cluster ID of each directory above the file. In a project not its own it takes
+part as a guest from then on. A guest's node ID starts with `~`, which sorts
+last, so it does not displace the lock master. Files in a project nobody has
+open are not locked against other visitors.
+
+When the master cannot be reached and no holder is known, the hook lets the
+edit through with a warning rather than stopping all work on that machine.
 
 ## Model
 

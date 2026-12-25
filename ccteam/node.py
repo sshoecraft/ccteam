@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import checkpoint as checkpoint_mod
@@ -24,6 +24,9 @@ from . import watcher as watcher_mod
 
 
 log = logging.getLogger(__name__)
+
+# How long a session that joins another project waits to be heard there.
+GUEST_SETTLE_S = 0.5
 
 
 class StartupError(Exception):
@@ -77,6 +80,12 @@ class Node:
         self.running: bool = False
         self.standalone: bool = False
         self.p2p: bool = False
+        # Our membership in other sessions' projects, by cluster ID, for
+        # files of theirs that we edit.
+        self.guests: dict[str, Node] = {}
+        self.guest_lock = asyncio.Lock()
+        # Which nodes hold the lock on a file, to release the same ones.
+        self.routes: dict[str, list[Node]] = {}
 
     async def start(
         self,
@@ -102,7 +111,7 @@ class Node:
             # cross-instance coordination are disabled; MCP server still starts.
             log.warning(
                 "NATS unreachable at %s (%s) — ccteam running in STANDALONE mode. "
-                "Filesystem sync across non-shared project dirs is unavailable.",
+                "Nothing is locked or replicated.",
                 self.cfg.nats_url, exc,
             )
             self.standalone = True
@@ -147,6 +156,9 @@ class Node:
             pid=self.identity.pid,
             nats_url=self.cfg.nats_url,
             port=self.cfg.discovery_port,
+            project=self.root.name,
+            tree=cluster_mod.tree_id(self.root),
+            remote_hosts=self.cfg.peers,
         )
         self.discovery.on_peer_event(self.on_peer_event)
         await self.discovery.start()
@@ -159,13 +171,14 @@ class Node:
             self.identity.cluster_id, self.identity.node_id, self.root,
         )
 
-    async def start_p2p(self) -> None:
-        """Start in broker-free peer-to-peer mode (shared filesystem).
+    async def start_p2p(self, known: dict[str, discovery_mod.Peer] | None = None) -> None:
+        """Start in broker-free peer-to-peer mode, the default.
 
         No NATS: replication is unnecessary when every node shares the
         same bytes, so only the lock table is coordinated — via the
         election DLM over a per-node TCP listener. Discovery provides
         membership; no overlay, watcher, or event consumer is created.
+        ``known`` are members already heard from.
         """
         self.transport = p2p_transport_mod.Transport(port=self.cfg.dlm_port)
         await self.transport.start()
@@ -185,9 +198,13 @@ class Node:
             pid=self.identity.pid,
             nats_url=self.cfg.nats_url,
             port=self.cfg.discovery_port,
+            project=self.root.name,
+            tree=cluster_mod.tree_id(self.root),
+            remote_hosts=self.cfg.peers,
             dlm_port=self.transport.port,
         )
         self.discovery.on_peer_event(self.on_peer_event_p2p)
+        self.discovery.peers.update(known or {})
         await self.discovery.start()
 
         self.p2p = True
@@ -229,8 +246,82 @@ class Node:
         except Exception:
             log.exception("p2p membership handling failed for %s", event)
 
+    async def join_as_guest(self, root: Path, cluster_id: str) -> Node:
+        async with self.guest_lock:
+            if cluster_id in self.guests:
+                return self.guests[cluster_id]
+            assert self.discovery is not None
+            known = {
+                node_id: peer for node_id, peer in self.discovery.others.items()
+                if peer.announce.cluster_id == cluster_id
+            }
+            # "~" sorts after every hostname, so a guest does not take over
+            # as lock master from the sessions that live there.
+            guest = Node(self.cfg, root, replace(
+                self.identity, cluster_id=cluster_id, project_root=root,
+                node_id=f"~{cluster_mod.make_node_id()}",
+            ))
+            await guest.start_p2p(known)
+            # The master ignores requests from a node it has not heard of.
+            await asyncio.sleep(GUEST_SETTLE_S)
+            self.guests[cluster_id] = guest
+            log.info("joined %s to edit a file there", root)
+            return guest
+
+    async def nodes_for(self, full: Path) -> list[Node]:
+        """The nodes to lock a file with: one per project it lies in that
+        some session has open. Projects can be nested, so that may be several.
+        """
+        if not self.p2p or self.discovery is None:
+            return [self]
+        nodes = [self] if full.is_relative_to(self.root) else []
+        open_clusters = {p.announce.cluster_id for p in self.discovery.others.values()}
+        open_clusters.update(self.guests)
+        for folder in full.parents:
+            try:
+                cluster_id = cluster_mod.tree_cluster_id(folder)
+            except OSError:
+                continue  # the edit is about to create this directory
+            if cluster_id in open_clusters and cluster_id != self.identity.cluster_id:
+                nodes.append(await self.join_as_guest(folder, cluster_id))
+        # The same order in every session, so two cannot each hold one half.
+        return sorted(nodes, key=lambda n: n.identity.cluster_id) or [self]
+
+    async def claim(
+        self, path: str, mode: dlm_mod.LockMode, timeout_ms: int,
+    ) -> dlm_mod.ClaimResult:
+        start = time.monotonic()
+        full = (self.root / path).resolve()
+        already = self.routes.get(str(full), [])
+        taken: list[Node] = []
+        for node in await self.nodes_for(full):
+            assert node.dlm is not None
+            left = timeout_ms - int((time.monotonic() - start) * 1000)
+            result = await node.dlm.claim(node.relative_path(str(full)), mode, max(left, 1))
+            if not result.granted:
+                for other in taken:
+                    if other not in already:
+                        await other.dlm.release(other.relative_path(str(full)))
+                return result
+            taken.append(node)
+        self.routes[str(full)] = taken + [n for n in already if n not in taken]
+        return dlm_mod.ClaimResult(
+            granted=True, elapsed_ms=int((time.monotonic() - start) * 1000),
+        )
+
+    async def release(self, path: str) -> bool:
+        full = (self.root / path).resolve()
+        released = True
+        for node in self.routes.pop(str(full), [self]):
+            assert node.dlm is not None
+            released = await node.dlm.release(node.relative_path(str(full))) and released
+        return released
+
     async def stop(self) -> None:
         self.running = False
+        for guest in self.guests.values():
+            await guest.stop()
+        self.guests.clear()
         if self.consumer_task is not None:
             self.consumer_task.cancel()
             try:
@@ -252,12 +343,11 @@ class Node:
         """Subscribe to the overlay stream and apply events to the filesystem.
 
         Runs for the life of the node. Self-sent events are filtered out
-        by ``overlay.apply_event``. In SHARED cluster mode, events are
-        recorded but not applied to disk (peers share a filesystem).
+        by ``overlay.apply_event``. Events from a peer on the same files are
+        recorded but not applied: the change is already on disk here.
         """
         assert self.resources is not None
         assert self.overlay is not None
-        apply_files = not self.cfg.shared_filesystem
         sub = await self.resources.js.subscribe(
             subject=nats_client.event_subjects(self.identity.cluster_id),
             stream=self.resources.events_stream_name,
@@ -282,7 +372,9 @@ class Node:
                 except Exception:
                     log.exception("malformed event on %s; skipping", msg.subject)
                     continue
-                applied, reason = await self.overlay.apply_event(env, apply_files)
+                applied, reason = await self.overlay.apply_event(
+                    env, not self.on_same_files(env.sender),
+                )
                 if applied:
                     log.info(
                         "applied %s for %s from %s (%s)",
@@ -300,6 +392,12 @@ class Node:
                 await sub.unsubscribe()
             except Exception:
                 pass
+
+    def on_same_files(self, node_id: str) -> bool:
+        if self.discovery is None:
+            return False
+        peer = self.discovery.peers.get(node_id)
+        return peer is not None and peer.announce.tree == self.discovery.tree
 
     async def reconcile_checkpoint(
         self,
@@ -558,9 +656,19 @@ class Node:
         of preempted holders so peers have an audit trail.
         """
         assert self.dlm is not None
-        result, prior = await self.dlm.force_claim(
-            rel_path, dlm_mod.LockMode.EXCLUSIVE,
-        )
+        full = (self.root / rel_path).resolve()
+        nodes = await self.nodes_for(full)
+        prior: list[dlm_mod.Holder] = []
+        for node in nodes:
+            assert node.dlm is not None
+            result, holders = await node.dlm.force_claim(
+                node.relative_path(str(full)), dlm_mod.LockMode.EXCLUSIVE,
+            )
+            prior.extend(holders)
+            if not result.granted:
+                break
+        else:
+            self.routes[str(full)] = nodes
         if result.granted and self.overlay is not None:
             env = overlay_mod.EventEnvelope(
                 type=overlay_mod.EventType.CLAIM.value,
@@ -611,6 +719,17 @@ class Node:
         )
         return meta
 
+    def relative_path(self, path: str) -> str:
+        """The lock key's form of a path: relative to this node's root.
+
+        Paths outside the project stay absolute.
+        """
+        full = (self.root / path).resolve()
+        try:
+            return full.relative_to(self.root).as_posix()
+        except ValueError:
+            return full.as_posix()
+
     def peers(self) -> list[PeerInfo]:
         if self.discovery is None:
             return []
@@ -625,6 +744,16 @@ class Node:
                 last_seen=p.last_seen,
             )
             for p in self.discovery.peers.values()
+        ]
+
+    def other_copies(self) -> list[dict]:
+        """Sessions in a same-named project on different files."""
+        if self.discovery is None:
+            return []
+        return [
+            {"node_id": p.announce.node_id, "hostname": p.announce.hostname, "addr": p.addr[0]}
+            for p in self.discovery.others.values()
+            if p.announce.project == self.root.name
         ]
 
     async def on_peer_event(self, peer: discovery_mod.Peer, event: str) -> None:
@@ -646,7 +775,8 @@ def bootstrap_from_cwd(
     """Convenience constructor: detect project root, build identity, load config."""
     pr = project_root_mod.find(cwd)
     cfg = config_mod.load(pr.path, **cfg_overrides)
-    identity = cluster_mod.make_identity(
-        pr.path, cluster_override or cfg.cluster_name_override,
-    )
+    name = cluster_override or cfg.cluster_name_override
+    if name is None and cfg.effective_dlm_backend() == "p2p":
+        name = cluster_mod.tree_name(pr.path)
+    identity = cluster_mod.make_identity(pr.path, name)
     return Node(cfg=cfg, root=pr.path, identity=identity)

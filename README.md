@@ -46,30 +46,45 @@ Three layers, each doing one thing:
 - **Linux or macOS.** Windows is not supported — run in WSL if you must.
 - Python 3.9+ (MCP transport is the bundle's stdlib `ccenvmcp` shim, not the
   official `mcp` SDK, so no 3.10 floor).
-- A reachable `nats-server` with JetStream enabled (run your own; the
-  package does not ship or auto-launch one).
+- Only to replicate between separate copies of a project: a reachable
+  `nats-server` with JetStream enabled (run your own; the package does not
+  ship or auto-launch one).
 - Claude Code itself, for the MCP integration.
 
 ## Quick start
 
+Run the installer on every machine, as the user who runs Claude Code:
+
 ```bash
-# 1. Get NATS running somewhere (local for dev).
-brew install nats-server   # or grab a release binary
-nats-server -js &
-
-# 2. Install the package.
-git clone https://github.com/sshoecraft/ccteam.git
-cd ccteam
-pip3 install --user .
-
-# 3. Point ccteam at your NATS server.
-export CCTEAM_NATS_URL=nats://localhost:4222
-
-# 4. Install the Claude Code plugin (wires up the MCP server + hooks).
-claude plugin install ./plugin
+./install.sh
 ```
 
-Open Claude Code in a project. On first run, ccteam founds a new
+It installs the Python package and the Claude Code plugin. ccenv must be
+installed first, because ccteam uses its `ccenvmcp` package. Re-run it to
+upgrade. Restart any open sessions afterwards.
+
+That is all when sessions work on the same files, whether on one machine or
+on several that mount the same directory (NFS, SMB). They find each other on
+the local network and there is nothing to configure or run. `ccteam peers`
+lists them.
+
+**Machines on different networks, same files:** name the hosts on the other
+network in `.ccteam/config.json`. One side naming the other is enough, and a
+file on the shared directory serves every machine:
+
+```json
+{ "peers": ["192.168.120.10"] }
+```
+
+**Each machine has its own copy of the project:** changes then have to be
+replicated, which needs a NATS server you run. Point every machine at it:
+
+```bash
+nats-server -js &
+export CCTEAM_NATS_URL=nats://localhost:4222
+```
+
+With NATS, on first run in a project ccteam founds a new
 cluster from your current filesystem state and writes
 `.ccteam/checkpoint.json` + `.ccteam/manifest.json`. Commit
 those files to your repo so teammates on other machines receive the
@@ -83,13 +98,13 @@ Precedence (highest first): explicit arg → env var →
 
 | Env var | Default | Description |
 |---|---|---|
-| `CCTEAM_NATS_URL` | `nats://localhost:4222` | NATS server URL |
+| `CCTEAM_NATS_URL` | none | NATS server URL; setting it turns replication on |
 | `CCTEAM_DISCOVERY_PORT` | `7500` | UDP multicast port |
 | `CCTEAM_CLAIM_TIMEOUT_MS` | `30000` | Default claim wait |
 | `CCTEAM_MAX_DIFF_SIZE` | `1048576` | Max inline diff payload (1 MB) |
-| `CCTEAM_SHARED` | `false` | Shared-filesystem mode (don't apply peer diffs locally) |
-| `CCTEAM_DLM_BACKEND` | `auto` | Lock backend: `auto` \| `nats` \| `p2p`. `auto` → `p2p` when shared, else `nats` |
-| `CCTEAM_DLM_PORT` | `0` | TCP port for the p2p DLM listener (`0` = ephemeral, advertised via discovery) |
+| `CCTEAM_DLM_BACKEND` | `auto` | Lock backend: `auto` \| `nats` \| `p2p`. `auto` → `nats` when a NATS URL is set, else `p2p` |
+| `CCTEAM_DLM_PORT` | `0` | First of 64 TCP ports to try for the p2p DLM listener, one per session (`0` = ephemeral, advertised via discovery) |
+| `CCTEAM_PEERS` | none | Hosts on other networks to find sessions on, comma-separated |
 | `CCTEAM_CLUSTER` | auto | Override cluster name |
 
 ## MCP tools
@@ -132,15 +147,21 @@ will change — but they are *replicated* via a continuous filesystem
 watcher running inside the MCP server. Hashes are deduped against
 Claude's own edits so nothing double-publishes.
 
-## Shared filesystem (broker-free, no NATS)
+## Sessions on the same files (the default)
 
 If your peers share a mounted filesystem (same LAN, same NFS/SMB mount),
 replication is redundant — the bytes are already common to every node.
-In that case ccteam can coordinate locks **without NATS at all**:
+ccteam then coordinates locks **without NATS at all**, and detects this by
+itself: the project directory has the same inode number on every machine that
+mounts it. A session in a separate copy of the project has a different one;
+`ccteam peers` lists it under `other_copies` and does not lock against it.
 
-```bash
-export CCTEAM_SHARED=true        # → dlm_backend auto-resolves to p2p
-```
+Editing a file in a project another session has open locks it there too, also
+when one project is inside the other.
+
+Discovery is UDP multicast with TTL 1, which does not cross a router; hosts
+listed in `peers` are contacted directly. Sessions also connect to each other over TCP; if a firewall
+prevents that, edits go ahead unlocked with a warning.
 
 The p2p backend runs a broker-free, single-master (lowest-node-ID)
 election DLM over direct TCP between peers, with membership from the

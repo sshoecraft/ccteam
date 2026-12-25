@@ -1,0 +1,12 @@
+{
+  "name": "ccteam",
+  "owner": { "name": "Steve Shoecraft" },
+  "description": "ccteam: coordination between Claude Code sessions",
+  "plugins": [
+    {
+      "name": "ccteam",
+      "source": "./plugin",
+      "description": "File locks between Claude Code sessions editing the same project"
+    }
+  ]
+}

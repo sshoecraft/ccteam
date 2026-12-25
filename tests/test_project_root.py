@@ -36,3 +36,10 @@ def test_find_locates_git_as_convenience_marker(tmp_path: Path) -> None:
     result = project_root.find(nested)
     assert result.path == tmp_path
     assert result.marker == ".git"
+
+
+def test_user_settings_directory_does_not_make_home_a_project(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".ccteam").mkdir()
+    (tmp_path / "work").mkdir()
+    assert project_root.find(tmp_path / "work").path == tmp_path / "work"

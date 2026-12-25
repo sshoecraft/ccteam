@@ -13,6 +13,16 @@ Multicast is used instead of broadcast because:
 - It crosses LAN boundaries with TTL 1 set, and LANs rarely block
   ``239.0.0.0/8`` organization-local traffic.
 
+Some networks deliver multicast in one direction only: switches and access
+points filter it. A session therefore also announces directly to every other
+machine it has heard a session on, so hearing one way is enough for both sides
+to know each other. Hosts multicast does not reach at all, such as those
+behind a router, can be named in the ``peers`` setting.
+
+Only one of the sessions on the receiving machine gets a direct packet, so
+it repeats it on its own network with the sender's address filled in
+(``addr``).
+
 Wire format is JSON for readability and ease of debugging; packets are
 tiny and this is not a hot path.
 """
@@ -24,7 +34,7 @@ import logging
 import socket
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 
 
@@ -47,6 +57,10 @@ class Announce:
     nats_url: str
     sent_at: float
     dlm_port: int = 0  # peer's p2p DLM TCP listener port (0 = none)
+    project: str = ""  # name of the project directory
+    tree: str = ""  # cluster.tree_id of the project directory
+    direct: bool = False  # sent to this host, not to the multicast group
+    addr: str = ""  # original sender, when repeated for another network
 
     def to_bytes(self) -> bytes:
         return json.dumps({
@@ -59,6 +73,10 @@ class Announce:
             "nats_url": self.nats_url,
             "sent_at": self.sent_at,
             "dlm_port": self.dlm_port,
+            "project": self.project,
+            "tree": self.tree,
+            "direct": self.direct,
+            "addr": self.addr,
         }).encode("utf-8")
 
     @classmethod
@@ -78,6 +96,10 @@ class Announce:
                 nats_url=str(obj["nats_url"]),
                 sent_at=float(obj["sent_at"]),
                 dlm_port=int(obj.get("dlm_port", 0)),
+                project=str(obj.get("project", "")),
+                tree=str(obj.get("tree", "")),
+                direct=bool(obj.get("direct", False)),
+                addr=str(obj.get("addr", "")),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -108,6 +130,18 @@ class _Protocol(asyncio.DatagramProtocol):
         log.debug("discovery recv error: %s", exc)
 
 
+def is_own_address(addr: str) -> bool:
+    """Whether ``addr`` is this machine's. Hostnames are not unique enough."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            # Sends nothing: it only makes the kernel pick a source address,
+            # which for one of our own is that address.
+            probe.connect((addr, 9))
+        except OSError:
+            return False
+        return probe.getsockname()[0] == addr
+
+
 class Discovery:
     """Runs the announce sender and peer tracker.
 
@@ -128,6 +162,9 @@ class Discovery:
         announce_interval_s: float = ANNOUNCE_INTERVAL_S,
         peer_timeout_s: float = PEER_TIMEOUT_S,
         dlm_port: int = 0,
+        project: str = "",
+        tree: str = "",
+        remote_hosts: list[str] | None = None,
     ) -> None:
         self.cluster_id = cluster_id
         self.node_id = node_id
@@ -136,16 +173,23 @@ class Discovery:
         self.nats_url = nats_url
         self.port = port
         self.dlm_port = dlm_port
+        self.project = project
+        self.tree = tree
+        self.remote_hosts = list(remote_hosts or [])
         self.multicast_group = multicast_group
         self.announce_interval_s = announce_interval_s
         self.peer_timeout_s = peer_timeout_s
 
         self.peers: dict[str, Peer] = {}
+        # Sessions in every other cluster: who to join when we edit a file
+        # in their project.
+        self.others: dict[str, Peer] = {}
         self.running = False
 
         self.transport: asyncio.DatagramTransport | None = None
         self.send_sock: socket.socket | None = None
         self.announce_task: asyncio.Task | None = None
+        self.direct_task: asyncio.Task | None = None
         self.reap_task: asyncio.Task | None = None
         self.peer_handlers: list[PeerEventHandler] = []
 
@@ -180,6 +224,7 @@ class Discovery:
 
         self.running = True
         self.announce_task = asyncio.create_task(self.announce_loop())
+        self.direct_task = asyncio.create_task(self.direct_loop())
         self.reap_task = asyncio.create_task(self.reap_loop())
         log.info(
             "discovery started on %s:%d (cluster=%s node=%s)",
@@ -188,7 +233,7 @@ class Discovery:
 
     async def stop(self) -> None:
         self.running = False
-        for task in (self.announce_task, self.reap_task):
+        for task in (self.announce_task, self.direct_task, self.reap_task):
             if task is None:
                 continue
             task.cancel()
@@ -205,11 +250,22 @@ class Discovery:
         log.info("discovery stopped")
 
     def handle_announce(self, ann: Announce, addr: tuple[str, int]) -> None:
-        if ann.cluster_id != self.cluster_id:
+        if ann.direct:
+            # Our multicast loops back, so we get the repeated copy too.
+            self.repeat(replace(ann, direct=False, addr=addr[0]))
             return
         if ann.node_id == self.node_id:
             return
+        if ann.addr:
+            addr = (ann.addr, addr[1])
         now = time.monotonic()
+        if ann.cluster_id != self.cluster_id:
+            known = self.others.get(ann.node_id)
+            self.others[ann.node_id] = Peer(
+                announce=ann, addr=addr, last_seen=now,
+                first_seen=known.first_seen if known else now,
+            )
+            return
         existing = self.peers.get(ann.node_id)
         if existing is None:
             peer = Peer(announce=ann, addr=addr, last_seen=now, first_seen=now)
@@ -240,6 +296,8 @@ class Discovery:
             nats_url=self.nats_url,
             sent_at=time.time(),
             dlm_port=self.dlm_port,
+            project=self.project,
+            tree=self.tree,
         )
 
     async def announce_loop(self) -> None:
@@ -255,6 +313,48 @@ class Discovery:
                 log.warning("discovery send failed: %s", exc)
             await asyncio.sleep(self.announce_interval_s)
 
+    def repeat(self, ann: Announce) -> None:
+        if self.send_sock is None:
+            return
+        try:
+            self.send_sock.sendto(ann.to_bytes(), (self.multicast_group, self.port))
+        except OSError as exc:
+            log.warning("discovery repeat failed: %s", exc)
+
+    async def direct_loop(self) -> None:
+        """Announce to other machines without relying on multicast.
+
+        Apart from the multicast loop, so that a slow name lookup cannot
+        delay those announces until local peers think we have left.
+        """
+        loop = asyncio.get_running_loop()
+        assert self.send_sock is not None
+        resolved: dict[str, str] = {}
+        while self.running:
+            for host in self.remote_hosts:
+                if host in resolved:
+                    continue
+                try:
+                    found = await loop.getaddrinfo(
+                        host, self.port, family=socket.AF_INET, type=socket.SOCK_DGRAM,
+                    )
+                    resolved[host] = found[0][4][0]
+                except OSError as exc:
+                    log.warning("peer host %s: %s", host, exc)
+            targets = set(resolved.values())
+            targets.update(
+                addr for addr in
+                {p.addr[0] for p in [*self.peers.values(), *self.others.values()]}
+                if not is_own_address(addr)
+            )
+            data = replace(self.build_announce(), direct=True).to_bytes()
+            for target in targets:
+                try:
+                    await loop.sock_sendto(self.send_sock, data, (target, self.port))
+                except OSError as exc:
+                    log.warning("discovery send to %s failed: %s", target, exc)
+            await asyncio.sleep(self.announce_interval_s)
+
     async def reap_loop(self) -> None:
         while self.running:
             await asyncio.sleep(self.announce_interval_s)
@@ -267,3 +367,7 @@ class Discovery:
                 peer = self.peers.pop(node_id)
                 log.info("peer left (timeout): %s", node_id)
                 asyncio.create_task(self.fire(peer, "leave"))
+            self.others = {
+                node_id: peer for node_id, peer in self.others.items()
+                if now - peer.last_seen <= self.peer_timeout_s
+            }

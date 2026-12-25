@@ -1,7 +1,7 @@
 """MCP server entry point.
 
 Runs over stdio (the transport Claude Code uses). In addition to the MCP
-stdio loop, this process also listens on a per-project Unix socket so
+stdio loop, this process also listens on its session's Unix socket so
 the CLI shim (invoked by Claude Code hooks) can issue commands directly
 to the running session.
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,7 @@ and `recent_changes` to see what others have edited.
 def unavailable_msg(node: node_mod.Node, feature: str) -> str:
     """Explain why a feature is unavailable, given the node's mode."""
     if node.p2p:
-        return f"{feature} unavailable in p2p mode (shared filesystem, no NATS)"
+        return f"{feature} needs NATS, which is only used between separate copies of a project"
     if node.standalone:
         return "ccteam standalone: NATS unreachable — coordination disabled"
     return "node not started"
@@ -66,7 +67,11 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
 
     @mcp.tool()
     async def peers() -> dict:
-        """List active peers for this cluster."""
+        """List the other sessions working on the same files as this one.
+
+        `other_copies` lists sessions in a project of the same name whose
+        files are a different copy; edits are not coordinated with those.
+        """
         return {
             "cluster_id": node.identity.cluster_id,
             "me": {
@@ -87,6 +92,7 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
                 }
                 for p in node.peers()
             ],
+            "other_copies": node.other_copies(),
         }
 
     @mcp.tool()
@@ -108,12 +114,12 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
         lock_mode = dlm_mod.LockMode.EXCLUSIVE if mode.lower().startswith("ex") else dlm_mod.LockMode.SHARED
         effective_timeout = timeout_ms if timeout_ms is not None else node.cfg.claim_timeout_ms
         results = []
-        for path in paths:
+        for path in map(node.relative_path, paths):
             snap = (
                 node.overlay.snapshot(path)
                 if has_overlay and lock_mode == dlm_mod.LockMode.EXCLUSIVE else None
             )
-            result = await node.dlm.claim(path, lock_mode, effective_timeout)
+            result = await node.claim(path, lock_mode, effective_timeout)
             results.append({
                 "path": path,
                 "granted": result.granted,
@@ -139,9 +145,9 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
             return {"released": False, "error": unavailable_msg(node, "release")}
         has_overlay = node.overlay is not None
         results = []
-        for path in paths:
+        for path in map(node.relative_path, paths):
             env = await node.overlay.publish_on_release(path) if has_overlay else None
-            ok = await node.dlm.release(path)
+            ok = await node.release(path)
             if has_overlay:
                 await node.overlay.publish_release(path)
             results.append({
@@ -169,7 +175,6 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
                 "created_by": cp.created_by if cp else None,
                 "message": cp.message if cp else None,
             },
-            "shared_filesystem": node.cfg.shared_filesystem,
             "nats_url": node.cfg.nats_url,
         }
 
@@ -234,7 +239,7 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
         if node.dlm is None:
             return {"granted": False, "error": unavailable_msg(node, "force_claim")}
         results = []
-        for path in paths:
+        for path in map(node.relative_path, paths):
             r = await node.force_claim(path, reason)
             r["path"] = path
             results.append(r)
@@ -292,7 +297,9 @@ def build_mcp(node: node_mod.Node) -> FastMCP:
 def build_ipc_handler(node: node_mod.Node) -> local_ipc.Handler:
     async def handle(req: local_ipc.Request) -> local_ipc.Response:
         cmd = req.command
-        args = req.args or {}
+        args = dict(req.args or {})
+        if "path" in args:
+            args["path"] = node.relative_path(args["path"])
 
         if cmd == "claim":
             if node.dlm is None:
@@ -306,7 +313,7 @@ def build_ipc_handler(node: node_mod.Node) -> local_ipc.Handler:
                 node.overlay.snapshot(path)
                 if has_overlay and mode == dlm_mod.LockMode.EXCLUSIVE else None
             )
-            result = await node.dlm.claim(path, mode, timeout_ms)
+            result = await node.claim(path, mode, timeout_ms)
             if result.granted:
                 if has_overlay:
                     await node.overlay.publish_claim(path, mode.value)
@@ -315,6 +322,7 @@ def build_ipc_handler(node: node_mod.Node) -> local_ipc.Handler:
             return local_ipc.Response(
                 ok=result.granted,
                 data={
+                    "path": path,
                     "granted": result.granted,
                     "timed_out": result.timed_out,
                     "elapsed_ms": result.elapsed_ms,
@@ -334,7 +342,7 @@ def build_ipc_handler(node: node_mod.Node) -> local_ipc.Handler:
             has_overlay = node.overlay is not None
             path = args["path"]
             env = await node.overlay.publish_on_release(path) if has_overlay else None
-            ok = await node.dlm.release(path)
+            ok = await node.release(path)
             if has_overlay:
                 await node.overlay.publish_release(path)
             return local_ipc.Response(
@@ -350,6 +358,7 @@ def build_ipc_handler(node: node_mod.Node) -> local_ipc.Handler:
                     "cluster_id": node.identity.cluster_id,
                     "node_id": node.identity.node_id,
                     "root": str(node.root),
+                    "backend": node.cfg.effective_dlm_backend(),
                     "peers": len(node.peers()),
                     "checkpoint_number": cp.checkpoint_number if cp else None,
                     "checkpoint_id": cp.checkpoint_id if cp else None,
@@ -366,7 +375,7 @@ def build_ipc_handler(node: node_mod.Node) -> local_ipc.Handler:
                         "pid": p.pid,
                         "addr": p.addr,
                     } for p in node.peers()
-                ]},
+                ], "other_copies": node.other_copies()},
             )
 
         if cmd == "force_claim":
@@ -413,17 +422,18 @@ async def run(
         # Edit/Write are never blocked or annotated.
         print(
             f"ccteam: NATS unreachable at {node.cfg.nats_url} — running in STANDALONE mode. "
-            "Filesystem sync across non-shared project dirs is unavailable.",
+            "Nothing is locked or replicated.",
             file=sys.stderr,
         )
     else:
         if node.p2p:
             print(
-                f"ccteam: shared-filesystem P2P mode — broker-free DLM on TCP "
-                f"port {node.transport.port if node.transport else 0}, no NATS.",
+                f"ccteam: coordinating directly with other sessions, on TCP "
+                f"port {node.transport.port if node.transport else 0}.",
                 file=sys.stderr,
             )
-        ipc_path = local_ipc.socket_path_for(node.root)
+        local_ipc.remove_dead_sockets()
+        ipc_path = local_ipc.socket_path_for(os.getppid())
         ipc = local_ipc.Server(ipc_path, build_ipc_handler(node))
         await ipc.start()
 

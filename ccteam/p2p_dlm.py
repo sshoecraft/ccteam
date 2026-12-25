@@ -278,7 +278,9 @@ class P2PDlm:
         self, path: str, mode: LockMode, remaining: float, start: float,
     ) -> ClaimResult | None:
         key = path_key(path)
-        granted = self._master_admit(key, path, self.node_id, mode)
+        granted = self._master_admit(
+            key, path, self.node_id, mode, self.hostname, self.pid,
+        )
         if granted:
             self.held[key] = (path, mode.value)
             return ClaimResult(granted=True, elapsed_ms=self._ms(start))
@@ -355,7 +357,10 @@ class P2PDlm:
 
     # ── master-side table operations (synchronous mutation) ──────────
 
-    def _master_admit(self, key: str, path: str, node_id: str, mode: LockMode) -> bool:
+    def _master_admit(
+        self, key: str, path: str, node_id: str, mode: LockMode,
+        hostname: str = "", pid: int = 0,
+    ) -> bool:
         """Grant immediately iff no queue ahead and compatible. FIFO-fair."""
         if self.waiters.get(key):
             return False
@@ -363,7 +368,6 @@ class P2PDlm:
         if not compatible(state, node_id, mode):
             return False
         holders = [h for h in state.holders if h.node != node_id]
-        hostname, pid = (self.hostname, self.pid) if node_id == self.node_id else ("", 0)
         holders.append(self.make_holder(node_id, mode, hostname, pid))
         self.table[key] = LockState(path=path, holders=holders)
         return True
@@ -468,7 +472,9 @@ class P2PDlm:
                     "status": "not_master", "prior": [],
                 })
             return
-        if self._master_admit(key, path, node_id, mode):
+        if self._master_admit(
+            key, path, node_id, mode, msg.get("hostname", ""), int(msg.get("pid", 0)),
+        ):
             addr = self.members().get(node_id)
             if addr is not None:
                 host, port, _, _ = addr

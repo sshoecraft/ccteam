@@ -15,12 +15,24 @@
   "hostname": "<full hostname>",
   "pid": 12345,
   "nats_url": "nats://...",
-  "sent_at": 1745366400.5
+  "sent_at": 1745366400.5,
+  "dlm_port": 40123,
+  "project": "<project directory name>",
+  "tree": "<inode number of the project directory>",
+  "direct": false,
+  "addr": ""
 }
 ```
 
+The packet also goes by unicast, with `direct` true, to every other machine a
+session is known on and to every host named in `peers`. The kernel hands it to
+one session there, which multicasts it again with `direct` false and `addr`
+set to the sender's address. So two machines join when either one hears the
+other; networks that pass multicast one way only are common.
+
 Receivers filter by `cluster_id` (must match their own) and ignore self-
-echoes (matching `node_id`). Announce interval: 2 s. Peer timeout: 6 s.
+echoes (matching `node_id`). Without NATS, `cluster_id` is
+`sha1("<project>:<tree>")[:16]`. Announce interval: 2 s. Peer timeout: 6 s.
 
 ## NATS resources (per cluster)
 
@@ -110,7 +122,14 @@ ccteam does not touch `.git/` or know about branches.
 
 ## Local IPC (hook ↔ server)
 
-Socket path: `~/.ccteam/runtime/<sha256(project_root)[:16]>.sock`.
+Socket path: `~/.ccteam/runtime/<sha256(hostname)[:8]>-<pid>.sock`, one per
+session, where `pid` is the Claude Code process. The MCP server is that
+process's child; a hook is a descendant and walks up its own ancestors to
+the nearest one that has a socket. It never uses another session's socket,
+because a lock belongs to the session whose server took it.
+
+`path` arguments may be absolute; the server makes them relative to its own
+project root, so the lock key does not depend on the hook's directory.
 
 Line-delimited JSON: one request object, newline, response object,
 newline. Commands: `claim`, `release`, `status`, `peers`.

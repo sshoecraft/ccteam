@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ccteam"
-version = "0.3.0"
+version = "0.10.0"
 description = "MCP coordination layer for multiple Claude Code instances working on the same codebase"
 readme = "README.md"
 requires-python = ">=3.9"

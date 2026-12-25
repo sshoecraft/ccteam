@@ -9,8 +9,8 @@ Manual mode: subcommands like ``ccteam claim foo.py``,
 ``ccteam status``, ``ccteam peers`` — useful for debugging
 and direct operation without a hook.
 
-If no MCP server is running for the current project (no socket), the
-hook mode exits 0 silently so that missing-coordinator never blocks
+If the hook's own session has no MCP server (no socket), the hook mode
+exits 0 silently so that missing-coordinator never blocks
 edits. Manual mode prints a clear error.
 """
 from __future__ import annotations
@@ -40,13 +40,13 @@ def load_hook_payload() -> dict | None:
 
 def extract_paths_from_tool_input(tool_name: str, tool_input: dict) -> list[str]:
     """Map Claude Code tool_input shapes to the files they would modify."""
-    if tool_name in {"Edit", "Write", "NotebookEdit"}:
+    if tool_name in {"Edit", "Write", "MultiEdit"}:
         p = tool_input.get("file_path")
-        return [p] if p else []
-    if tool_name == "MultiEdit":
-        p = tool_input.get("file_path")
-        return [p] if p else []
-    return []
+    elif tool_name == "NotebookEdit":
+        p = tool_input.get("notebook_path")
+    else:
+        p = None
+    return [p] if p else []
 
 
 HOOK_CLAIM_TIMEOUT_MS = 5_000
@@ -63,157 +63,149 @@ def format_block_message(path: str, data: dict) -> str:
         f"ccteam: {path} is held by {holder_desc}. "
         f"Their edit is still in progress after a {HOOK_CLAIM_TIMEOUT_MS // 1000}s grace.\n"
         "Surface this to the user. Options:\n"
-        f"  - Wait longer: call mcp__ccteam__claim with paths=['{path}'] and timeout_ms=30000\n"
-        "  - Check peers: call mcp__ccteam__peers to see who is connected\n"
-        f"  - Preempt: call mcp__ccteam__force_claim with paths=['{path}'] and a reason\n"
+        f"  - Wait longer: call the ccteam `claim` tool with paths=['{path}'] and timeout_ms=30000\n"
+        "  - Check peers: call the ccteam `peers` tool to see who is connected\n"
+        f"  - Preempt: call the ccteam `force_claim` tool with paths=['{path}'] and a reason\n"
         "  - Skip: don't edit this file for now\n"
     )
 
 
 async def hook_pretooluse(payload: dict, socket_path: Path) -> int:
-    tool_name = payload.get("tool_name", "")
-    tool_input = payload.get("tool_input", {}) or {}
-    paths = extract_paths_from_tool_input(tool_name, tool_input)
-    if not paths:
-        return 0
-
-    if not socket_path.exists():
-        return 0  # No coordinator; don't block edits.
-
+    paths = extract_paths_from_tool_input(
+        payload.get("tool_name", ""), payload.get("tool_input") or {},
+    )
     for path in paths:
-        rel = to_relative(path)
         try:
             resp = await local_ipc.call(
                 socket_path, "claim",
-                path=rel, mode="exclusive", timeout_ms=HOOK_CLAIM_TIMEOUT_MS,
+                path=absolute(path), mode="exclusive", timeout_ms=HOOK_CLAIM_TIMEOUT_MS,
             )
         except (FileNotFoundError, ConnectionRefusedError):
-            return 0
+            return 0  # No coordinator; don't block edits.
+        if not resp.ok and not resp.data.get("holders"):
+            # Nobody is known to hold it: the session keeping the lock table
+            # did not answer. That must not stop all work here.
+            print(json.dumps({"systemMessage": (
+                f"ccteam: editing {resp.data.get('path', path)} WITHOUT a lock; "
+                f"{resp.error or 'no answer'}, and no session is known to hold it. "
+                "Another session may be unreachable (firewall?). See `ccteam peers`."
+            )}))
+            continue
         if not resp.ok:
-            sys.stderr.write(format_block_message(rel, resp.data))
+            sys.stderr.write(format_block_message(resp.data.get("path", path), resp.data))
             return 2
     return 0
 
 
 async def hook_posttooluse(payload: dict, socket_path: Path) -> int:
-    tool_name = payload.get("tool_name", "")
-    tool_input = payload.get("tool_input", {}) or {}
-    paths = extract_paths_from_tool_input(tool_name, tool_input)
-    if not paths or not socket_path.exists():
-        return 0
-
+    paths = extract_paths_from_tool_input(
+        payload.get("tool_name", ""), payload.get("tool_input") or {},
+    )
     for path in paths:
-        rel = to_relative(path)
         try:
-            await local_ipc.call(socket_path, "release", path=rel)
+            await local_ipc.call(socket_path, "release", path=absolute(path))
         except (FileNotFoundError, ConnectionRefusedError):
             pass
     return 0
 
 
-def to_relative(path: str) -> str:
-    """Normalize a path (possibly absolute) to a project-root-relative form."""
+def absolute(path: str) -> str:
+    """Resolve against our cwd; the server makes it relative to its root."""
+    return str(Path(path).resolve())
+
+
+async def project_sessions(root: Path) -> list[Path]:
+    """Sockets of the live sessions on this machine working in ``root``."""
+    found = []
+    for path in local_ipc.host_sockets():
+        try:
+            resp = await local_ipc.call(path, "status")
+        except OSError:
+            continue
+        if resp.data.get("root") == str(root):
+            found.append(path)
+    return found
+
+
+async def choose_socket(session: int | None) -> Path | None:
+    """Pick the session a manual command talks to; explain when it can't.
+
+    In order: the one named with --session, the one we run inside, the only
+    one in this project. Several candidates are never guessed between, since
+    a claim or release acts in the chosen session's name.
+    """
+    if session is not None:
+        path = local_ipc.socket_path_for(session)
+        if path.exists():
+            return path
+        print(f"No ccteam server for session {session}", file=sys.stderr)
+        return None
+    own = local_ipc.own_session_socket()
+    if own is not None:
+        return own
     root = project_root_mod.find().path
-    p = Path(path).resolve()
+    found = await project_sessions(root)
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        print(f"No ccteam server running for {root}", file=sys.stderr)
+        return None
+    pids = ", ".join(str(local_ipc.session_pid_of(p)) for p in found)
+    print(
+        f"{len(found)} sessions are running in {root}; "
+        f"pick one with --session PID (one of: {pids})",
+        file=sys.stderr,
+    )
+    return None
+
+
+async def run_command(args: argparse.Namespace, command: str, **params: object) -> int:
+    socket_path = await choose_socket(args.session)
+    if socket_path is None:
+        return 1
     try:
-        return p.relative_to(root).as_posix()
-    except ValueError:
-        return p.as_posix()
+        resp = await local_ipc.call(socket_path, command, **params)
+    except (FileNotFoundError, ConnectionRefusedError):
+        print(f"ccteam server at {socket_path} is not running", file=sys.stderr)
+        return 1
+    if resp.error and not resp.data:
+        print(resp.error, file=sys.stderr)
+    else:
+        print(json.dumps(resp.data, indent=2))
+    return 0 if resp.ok else 1
 
 
 async def cmd_claim(args: argparse.Namespace) -> int:
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
-    rel = to_relative(args.path)
-    try:
-        resp = await local_ipc.call(
-            socket_path, "claim",
-            path=rel,
-            mode=args.mode,
-            timeout_ms=args.timeout_ms,
-        )
-    except (FileNotFoundError, ConnectionRefusedError):
-        print(f"No ccteam server running for {root}", file=sys.stderr)
-        return 1
-    print(json.dumps(resp.data, indent=2))
-    return 0 if resp.ok else 1
+    return await run_command(
+        args, "claim",
+        path=absolute(args.path), mode=args.mode, timeout_ms=args.timeout_ms,
+    )
 
 
 async def cmd_release(args: argparse.Namespace) -> int:
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
-    rel = to_relative(args.path)
-    try:
-        resp = await local_ipc.call(socket_path, "release", path=rel)
-    except (FileNotFoundError, ConnectionRefusedError):
-        print(f"No ccteam server running for {root}", file=sys.stderr)
-        return 1
-    print(json.dumps(resp.data, indent=2))
-    return 0 if resp.ok else 1
+    return await run_command(args, "release", path=absolute(args.path))
 
 
 async def cmd_status(args: argparse.Namespace) -> int:
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
-    try:
-        resp = await local_ipc.call(socket_path, "status")
-    except (FileNotFoundError, ConnectionRefusedError):
-        print(f"No ccteam server running for {root}", file=sys.stderr)
-        return 1
-    print(json.dumps(resp.data, indent=2))
-    return 0 if resp.ok else 1
+    return await run_command(args, "status")
 
 
 async def cmd_peers(args: argparse.Namespace) -> int:
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
-    try:
-        resp = await local_ipc.call(socket_path, "peers")
-    except (FileNotFoundError, ConnectionRefusedError):
-        print(f"No ccteam server running for {root}", file=sys.stderr)
-        return 1
-    print(json.dumps(resp.data, indent=2))
-    return 0 if resp.ok else 1
+    return await run_command(args, "peers")
 
 
 async def cmd_force_claim(args: argparse.Namespace) -> int:
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
-    rel = to_relative(args.path)
-    try:
-        resp = await local_ipc.call(
-            socket_path, "force_claim", path=rel, reason=args.reason,
-        )
-    except (FileNotFoundError, ConnectionRefusedError):
-        print(f"No ccteam server running for {root}", file=sys.stderr)
-        return 1
-    print(json.dumps(resp.data, indent=2))
-    return 0 if resp.ok else 1
+    return await run_command(
+        args, "force_claim", path=absolute(args.path), reason=args.reason,
+    )
 
 
 async def cmd_verify(args: argparse.Namespace) -> int:
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
-    try:
-        resp = await local_ipc.call(socket_path, "verify")
-    except (FileNotFoundError, ConnectionRefusedError):
-        print(f"No ccteam server running for {root}", file=sys.stderr)
-        return 1
-    print(json.dumps(resp.data, indent=2))
-    return 0 if resp.ok else 1
+    return await run_command(args, "verify")
 
 
 async def cmd_resync(args: argparse.Namespace) -> int:
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
-    rel = to_relative(args.path)
-    try:
-        resp = await local_ipc.call(socket_path, "resync", path=rel)
-    except (FileNotFoundError, ConnectionRefusedError):
-        print(f"No ccteam server running for {root}", file=sys.stderr)
-        return 1
-    print(json.dumps(resp.data, indent=2))
-    return 0 if resp.ok else 1
+    return await run_command(args, "resync", path=absolute(args.path))
 
 
 async def cmd_hook(args: argparse.Namespace) -> int:
@@ -221,8 +213,11 @@ async def cmd_hook(args: argparse.Namespace) -> int:
     if payload is None:
         print("hook mode requires a JSON payload on stdin", file=sys.stderr)
         return 1
-    root = project_root_mod.find().path
-    socket_path = local_ipc.socket_path_for(root)
+    # Only ever our own session's server. Falling back to another session's
+    # would take the lock in its name.
+    socket_path = local_ipc.own_session_socket()
+    if socket_path is None:
+        return 0  # No coordinator; don't block edits.
     if args.phase == "pre":
         return await hook_pretooluse(payload, socket_path)
     return await hook_posttooluse(payload, socket_path)
@@ -246,8 +241,7 @@ async def cmd_session_start(args: argparse.Namespace) -> int:
 
     cfg = config_mod.load(pr.path)
 
-    # The p2p backend (shared filesystem) needs no broker — skip the probe
-    # so we don't falsely warn about NATS being down.
+    # Without a configured NATS server there is nothing to probe.
     if cfg.effective_dlm_backend() == "p2p":
         return 0
 
@@ -275,8 +269,8 @@ async def cmd_session_start(args: argparse.Namespace) -> int:
 
     notice = (
         f"ccteam: NATS unreachable at {cfg.nats_url}. Running in STANDALONE mode — "
-        "filesystem sync across non-shared project directories is unavailable. "
-        "Start `nats-server -js` (or set CCTEAM_NATS_URL) to enable cross-instance coordination."
+        "nothing is locked or replicated. Start that server, or remove the "
+        "nats_url setting if all sessions work on the same files: they need no server."
     )
     print(json.dumps({
         "hookSpecificOutput": {
@@ -289,6 +283,10 @@ async def cmd_session_start(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ccteam")
+    parser.add_argument(
+        "--session", type=int, metavar="PID", default=None,
+        help="Claude Code process to act for, when several share this project",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_claim = sub.add_parser("claim", help="claim a path")

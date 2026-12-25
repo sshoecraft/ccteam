@@ -7,10 +7,13 @@ on Windows if you must.
 
 ## Running NATS
 
+NATS is needed only to replicate between separate copies of a project.
+Sessions on the same files, including over NFS, do not use it.
+
 ccteam does not ship or auto-launch nats-server. Pick one:
 
-- **Local dev:** `brew install nats-server && nats-server -js`. Config
-  defaults to `nats://localhost:4222`, which ccteam also defaults to.
+- **Local dev:** `brew install nats-server && nats-server -js`. Set
+  `CCTEAM_NATS_URL=nats://localhost:4222`.
 - **Team server:** run nats-server on a LAN-accessible host:
   ```
   nats-server -js -a 0.0.0.0 -p 4222
@@ -33,7 +36,7 @@ defaults.
   "discovery_port": 7500,
   "claim_timeout_ms": 120000,
   "max_diff_size": 1048576,
-  "shared_filesystem": false,
+  "peers": [],
   "log_level": "INFO",
   "cluster_name_override": null
 }
@@ -47,26 +50,22 @@ Environment variables (all `CCTEAM_*`):
 | `CCTEAM_DISCOVERY_PORT` | discovery_port |
 | `CCTEAM_CLAIM_TIMEOUT_MS` | claim_timeout_ms |
 | `CCTEAM_MAX_DIFF_SIZE` | max_diff_size |
-| `CCTEAM_SHARED` | shared_filesystem (bool) |
+| `CCTEAM_PEERS` | peers (comma-separated) |
 | `CCTEAM_CLUSTER` | cluster_name_override |
 | `CCTEAM_LOG_LEVEL` | log_level |
 
 ## Installing the plugin
 
-From a local clone:
+`./install.sh` installs the package and the plugin. The plugin comes from this
+repository's own marketplace manifest (`.claude-plugin/marketplace.json`).
 
-```
-claude plugin install ./plugin
-```
-
-This wires:
+The plugin wires:
 - MCP server `ccteam` (stdio, `ccteam-mcp`)
 - PreToolUse hook on `Edit|Write|NotebookEdit|MultiEdit` → `ccteam hook pre`
 - PostToolUse hook on the same matchers → `ccteam hook post`
 
-`ccteam-mcp` and `ccteam` must be on `PATH`. Install the
-Python package with `pip install .` from the project root, or add
-`<project>/.venv/bin` to your PATH.
+`ccteam-mcp` and `ccteam` must be on the `PATH` Claude Code runs with; the
+installer puts them in `~/.local/bin` and says so if that is missing.
 
 ## Working with git
 

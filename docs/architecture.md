@@ -1,5 +1,19 @@
 # ccteam architecture
 
+## Scope
+
+Several sessions on one project, on one machine or many. Any session may edit
+any file; the first to claim it holds it. Sessions on the same files need
+nothing but each other; separate working trees are kept identical by
+replication over NATS.
+
+ccdirector — a director session steering worker sessions in one shared tree
+on one machine — started inside this repository and now lives in ccenv
+(`ccdirector/`, design in ccenv's `docs/ccdirector.md`). It uses nothing of
+ccteam, and the two must not run in the same sessions: ccteam's watcher would
+replay every worker's edit onto the one shared tree, and `ccdirector start`
+refuses to run where ccteam is configured.
+
 ## Three layers
 
 ```
@@ -27,13 +41,14 @@
    traffic in the default (non-shared) mode. No direct TCP between peers
    — **except** in the shared-filesystem p2p backend (see below).
 3. **MCP server** — one per Claude Code session; exposes MCP tools and
-   a Unix socket for the hook CLI.
+   a Unix socket for that session's hooks. Sessions in the same project on
+   one machine are separate peers, exactly as sessions on two machines are.
 
 ## Coordination backends
 
 The lock table has two interchangeable backends, selected by
-`dlm_backend` (`auto` resolves to `p2p` when `shared_filesystem` else
-`nats`):
+`dlm_backend` (`auto` resolves to `nats` when a NATS URL is configured, else
+`p2p`):
 
 - **`nats`** — `dlm.DLM` over a NATS KV bucket (CAS). Pairs with the
   overlay/object-store for replication. Required when peers do **not**
@@ -80,6 +95,7 @@ layers are backend-agnostic.
   CAS semantics — no node-local lock table, no master election.
 - When a peer times out in discovery, surviving peers call
   `DLM.purge_node` to release its locks.
+- A missing coordinator never blocks an edit.
 
 ## Replication: hook path vs. watcher path
 

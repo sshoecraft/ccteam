@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -31,52 +31,51 @@ DEFAULT_DLM_PORT = 0  # 0 = ephemeral; OS picks a free port
 
 @dataclass
 class Config:
-    nats_url: str = DEFAULT_NATS_URL
+    nats_url: str = ""  # empty = NATS not in use
     discovery_port: int = DEFAULT_DISCOVERY_PORT
     claim_timeout_ms: int = DEFAULT_CLAIM_TIMEOUT_MS
     max_diff_size: int = DEFAULT_MAX_DIFF_SIZE
     cluster_name_override: str | None = None
-    shared_filesystem: bool = False
     dlm_backend: str = DEFAULT_DLM_BACKEND
     dlm_port: int = DEFAULT_DLM_PORT
     log_level: str = "INFO"
+    # Hosts on other networks whose sessions work on the same files.
+    peers: list[str] = field(default_factory=list)
 
     def effective_dlm_backend(self) -> str:
         """Resolve ``auto`` to a concrete backend.
 
-        On a shared filesystem the overlay/replication layer is redundant
-        (all nodes see the same bytes), so coordination only needs a lock
-        table — served by the broker-free peer-to-peer DLM. Otherwise we
-        need NATS for replication anyway, so the KV lock table rides along.
+        Sessions coordinate directly with each other unless someone has
+        named a NATS server. NATS is only for replicating between separate
+        copies of a project, and that needs a server the user runs, so
+        naming one is the request for it.
         """
         backend = self.dlm_backend.lower()
         if backend == "auto":
-            return "p2p" if self.shared_filesystem else "nats"
+            return "nats" if self.nats_url else "p2p"
         return backend
 
 
 _INT_FIELDS = {"discovery_port", "claim_timeout_ms", "max_diff_size", "dlm_port"}
-_BOOL_FIELDS = {"shared_filesystem"}
 _ENV_MAP = {
     "CCTEAM_NATS_URL": "nats_url",
     "CCTEAM_DISCOVERY_PORT": "discovery_port",
     "CCTEAM_CLAIM_TIMEOUT_MS": "claim_timeout_ms",
     "CCTEAM_MAX_DIFF_SIZE": "max_diff_size",
     "CCTEAM_CLUSTER": "cluster_name_override",
-    "CCTEAM_SHARED": "shared_filesystem",
     "CCTEAM_DLM_BACKEND": "dlm_backend",
     "CCTEAM_DLM_PORT": "dlm_port",
     "CCTEAM_LOG_LEVEL": "log_level",
+    "CCTEAM_PEERS": "peers",
 }
 
 
 def _coerce(field_name: str, raw: Any) -> Any:
     if field_name in _INT_FIELDS:
         return int(raw)
-    if field_name in _BOOL_FIELDS:
-        if isinstance(raw, bool):
-            return raw
-        return str(raw).lower() in {"1", "true", "yes", "on"}
+    if field_name == "peers":
+        hosts = raw.split(",") if isinstance(raw, str) else raw
+        return [str(h).strip() for h in hosts if str(h).strip()]
     return raw
 
 
@@ -117,4 +116,7 @@ def load(project_root: Path | None = None, **overrides: Any) -> Config:
         if key in known:
             data[key] = _coerce(key, value)
 
-    return Config(**data)
+    cfg = Config(**data)
+    if cfg.effective_dlm_backend() == "nats" and not cfg.nats_url:
+        cfg.nats_url = DEFAULT_NATS_URL
+    return cfg

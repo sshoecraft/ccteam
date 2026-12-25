@@ -15,6 +15,7 @@ payloads, easy to debug, and this is not a hot path.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import struct
@@ -25,6 +26,10 @@ log = logging.getLogger(__name__)
 
 LEN_PREFIX = struct.Struct(">I")
 MAX_FRAME = 4 * 1024 * 1024  # 4 MB ceiling; DLM messages are tiny
+
+# A configured port is where the search starts: every session on a machine
+# needs its own listener, and they all read the same configuration.
+PORT_SPAN = 64
 
 # Handler receives one decoded message; any reply is sent back as a
 # separate message via Transport.send(), so the handler returns nothing.
@@ -58,9 +63,17 @@ class Transport:
         self.handler = handler
 
     async def start(self) -> None:
-        self.server = await asyncio.start_server(
-            self.handle_client, host=self.bind_host, port=self.port,
-        )
+        last = self.port + PORT_SPAN - 1 if self.port else 0
+        while True:
+            try:
+                self.server = await asyncio.start_server(
+                    self.handle_client, host=self.bind_host, port=self.port,
+                )
+                break
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE or self.port >= last:
+                    raise
+                self.port += 1
         # Resolve the actual bound port when an ephemeral port was requested.
         sock = self.server.sockets[0]
         self.port = sock.getsockname()[1]

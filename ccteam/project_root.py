@@ -40,8 +40,13 @@ def find(start: Path | None = None) -> ProjectRoot:
     """
     start_path = (start or Path.cwd()).resolve()
     current = start_path
+    home = Path.home().resolve()
     while True:
         for marker in MARKERS:
+            # ~/.ccteam holds user settings and sockets; it does not make the
+            # home directory a project.
+            if marker == ".ccteam" and current == home:
+                continue
             if (current / marker).exists():
                 return ProjectRoot(path=current, marker=marker)
         parent = current.parent

@@ -1,11 +1,14 @@
 """Unix-socket IPC between the CLI shim (hook) and the running MCP server.
 
-The MCP server listens on a per-project Unix socket. The CLI shim
-(invoked by Claude Code hooks) discovers the same socket path, connects,
-sends a line-delimited JSON request, reads one line back, and exits.
+Each Claude Code session runs its own MCP server, and each server listens
+on its own Unix socket. A hook must reach the server of the session that
+fired it: locks belong to a session, so asking another session's server
+would take the lock in that session's name and exclude nobody.
 
-Socket path: ``~/.ccteam/runtime/<sha256(cwd)[:16]>.sock``. Both
-sides derive it from their cwd, so there is no ambient configuration.
+Socket path: ``~/.ccteam/runtime/<sha256(hostname)[:8]>-<pid>.sock``, where
+pid is the Claude Code process. The server is its direct child; a hook is a
+descendant, and finds the socket by walking up its own ancestors. The
+hostname keeps machines that share a home directory apart.
 """
 from __future__ import annotations
 
@@ -14,6 +17,8 @@ import hashlib
 import json
 import logging
 import os
+import socket
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -28,9 +33,72 @@ def runtime_dir() -> Path:
     return base
 
 
-def socket_path_for(project_root: Path) -> Path:
-    tag = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:16]
-    return runtime_dir() / f"{tag}.sock"
+def host_tag() -> str:
+    return hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:8]
+
+
+def socket_path_for(session_pid: int) -> Path:
+    return runtime_dir() / f"{host_tag()}-{session_pid}.sock"
+
+
+def session_pid_of(socket_path: Path) -> int:
+    return int(socket_path.stem.rsplit("-", 1)[1])
+
+
+def host_sockets() -> list[Path]:
+    """Sockets of every session on this machine, dead ones included."""
+    return sorted(runtime_dir().glob(f"{host_tag()}-*.sock"))
+
+
+def parent_pids() -> dict[int, int]:
+    """{pid: parent pid} for every process, on systems without /proc."""
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True,
+    ).stdout
+    return {int(pid): int(ppid) for pid, ppid in (ln.split() for ln in out.splitlines())}
+
+
+def ancestors() -> list[int]:
+    """This process's ancestors, nearest first."""
+    table = None if Path("/proc/self/stat").exists() else parent_pids()
+    chain: list[int] = []
+    pid = os.getppid()
+    while pid > 1 and pid not in chain:
+        chain.append(pid)
+        if table is not None:
+            pid = table.get(pid, 0)
+            continue
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            break
+        # The command name (field 2) may itself contain spaces and parens.
+        pid = int(stat.rpartition(")")[2].split()[1])
+    return chain
+
+
+def own_session_socket() -> Path | None:
+    """Socket of the session this process runs under, or None.
+
+    Nearest ancestor first, so a session started from inside another one
+    finds its own server and not the outer session's.
+    """
+    for pid in ancestors():
+        path = socket_path_for(pid)
+        if path.exists():
+            return path
+    return None
+
+
+def remove_dead_sockets() -> None:
+    """Delete sockets left behind by sessions that were killed."""
+    for path in host_sockets():
+        try:
+            os.kill(session_pid_of(path), 0)
+        except ProcessLookupError:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            pass  # alive, another user's
 
 
 @dataclass
@@ -59,6 +127,7 @@ class Server:
         self.socket_path = socket_path
         self.handler = handler
         self.server: asyncio.base_events.Server | None = None
+        self.inode: int | None = None
 
     async def start(self) -> None:
         if self.socket_path.exists():
@@ -72,6 +141,7 @@ class Server:
             self.handle_client, path=str(self.socket_path),
         )
         os.chmod(self.socket_path, 0o600)
+        self.inode = self.socket_path.stat().st_ino
         log.info("IPC socket listening at %s", self.socket_path)
 
     async def stop(self) -> None:
@@ -79,8 +149,11 @@ class Server:
             self.server.close()
             await self.server.wait_closed()
             self.server = None
+        # Reconnecting the MCP server starts a replacement on this same path,
+        # possibly before this one has finished stopping. Leave its socket be.
         try:
-            self.socket_path.unlink()
+            if self.socket_path.stat().st_ino == self.inode:
+                self.socket_path.unlink()
         except FileNotFoundError:
             pass
         log.info("IPC socket stopped")
