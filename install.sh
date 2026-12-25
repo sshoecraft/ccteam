@@ -1,7 +1,7 @@
 #!/bin/bash
-# Install or upgrade ccteam for the current user: the Python package and the
-# Claude Code plugin (MCP server + hooks). Install ccenv first; ccteam uses
-# its ccenvmcp package.
+# Install or upgrade ccteam for the current user: the Python package, the
+# Claude Code plugin (MCP server + hooks), and ccteam's own section in
+# ~/.claude/CLAUDE.md. Install ccenv first; ccteam uses its ccenvmcp package.
 #
 # There is nothing to configure: sessions on the same files find each other.
 #
@@ -35,6 +35,7 @@ USER_BASE_SET="${PYTHONUSERBASE:-}"
 # Same location on Linux and macOS, and the same one ccenv installs to.
 export PYTHONUSERBASE="$HOME/.local"
 USER_BIN="$PYTHONUSERBASE/bin"
+PLUGIN_HOME="$HOME/.local/share/ccteam/marketplace"
 
 # Distributions that mark their Python externally managed refuse --user
 # installs too. These go to ~/.local, which the distribution does not manage.
@@ -84,10 +85,35 @@ while read -r id scope; do
         warn "$id is also installed at $scope scope; remove it, or its hooks run twice"
     fi
 done < "$STAGE/installed"
-claude plugin marketplace add "$SCRIPT_DIR" >/dev/null || fail "could not add the plugin marketplace"
-claude plugin marketplace update ccteam >/dev/null || fail "could not refresh the plugin marketplace"
+if claude plugin marketplace list --json | grep -q '"name": *"ccteam"'; then
+    claude plugin marketplace remove ccteam >/dev/null || fail "could not remove the old plugin marketplace"
+fi
+# Claude Code reads a plugin from a local marketplace's own folder, live. That
+# must never be the source: every edit there would at once run in all
+# sessions, on every machine that shares it, against whatever is installed.
+rm -rf "$PLUGIN_HOME"
+mkdir -p "$PLUGIN_HOME"
+(cd "$STAGE/ccteam-source" && tar -cf - .claude-plugin plugin) | tar -xf - -C "$PLUGIN_HOME"
+python3 - "$PLUGIN_HOME/plugin/.claude-plugin/plugin.json" "$WANT" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+path.write_text(json.dumps({**json.loads(path.read_text()), "version": sys.argv[2]}, indent=2) + "\n")
+PY
+claude plugin marketplace add "$PLUGIN_HOME" >/dev/null || fail "could not add the plugin marketplace"
 claude plugin install ccteam@ccteam >/dev/null || fail "could not install the plugin"
-info "ccteam@ccteam installed"
+claude plugin list --json | python3 -c '
+import json, os, sys
+for p in json.load(sys.stdin):
+    if p["id"] == "ccteam@ccteam":
+        used = [os.path.realpath(p[k]) for k in ("installPath", "readFromFolder") if p.get(k)]
+        source = os.path.realpath(sys.argv[1])
+        sys.exit(any(u == source or u.startswith(source + os.sep) for u in used))
+sys.exit(1)' "$SCRIPT_DIR" || fail "Claude Code does not run the plugin from its installed copy"
+info "ccteam@ccteam installed in $PLUGIN_HOME"
+
+echo "== CLAUDE.md"
+python3 "$STAGE/ccteam-source/scripts/update_claude_md.py" || fail "could not update CLAUDE.md"
 
 echo "== Check"
 # With the environment the user's shell has, not the one set up above.

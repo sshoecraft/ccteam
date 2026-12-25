@@ -14,7 +14,9 @@ from . import cluster as cluster_mod
 from . import config as config_mod
 from . import dlm as dlm_mod
 from . import discovery as discovery_mod
+from . import keys as keys_mod
 from . import manifest as manifest_mod
+from . import messages as messages_mod
 from . import nats_client
 from . import overlay as overlay_mod
 from . import p2p_dlm as p2p_dlm_mod
@@ -86,6 +88,9 @@ class Node:
         self.guest_lock = asyncio.Lock()
         # Which nodes hold the lock on a file, to release the same ones.
         self.routes: dict[str, list[Node]] = {}
+        self.ring: keys_mod.KeyRing | None = None
+        # Messages between sessions. A guest shares its owner's.
+        self.board: messages_mod.Board | None = None
 
     async def start(
         self,
@@ -180,7 +185,16 @@ class Node:
         membership; no overlay, watcher, or event consumer is created.
         ``known`` are members already heard from.
         """
-        self.transport = p2p_transport_mod.Transport(port=self.cfg.dlm_port)
+        self.started_at = time.time()
+        if self.ring is None:
+            self.ring = keys_mod.KeyRing(self.root, keys_mod.MachineKey.load())
+        self.ring.publish()
+        if self.board is None:
+            self.board = messages_mod.Board(self)
+        self.transport = keys_mod.SealedTransport(
+            self.identity.node_id, self.ring, self.peer_at, self.key_of,
+            port=self.cfg.dlm_port,
+        )
         await self.transport.start()
 
         self.dlm = p2p_dlm_mod.P2PDlm(
@@ -190,6 +204,7 @@ class Node:
             transport=self.transport,
             members_fn=self.p2p_members,
         )
+        self.transport.on_message(self.on_frame)
 
         self.discovery = discovery_mod.Discovery(
             cluster_id=self.identity.cluster_id,
@@ -202,14 +217,18 @@ class Node:
             tree=cluster_mod.tree_id(self.root),
             remote_hosts=self.cfg.peers,
             dlm_port=self.transport.port,
+            sign=self.sign_announce,
+            verify=self.verify_announce,
         )
         self.discovery.on_peer_event(self.on_peer_event_p2p)
-        self.discovery.peers.update(known or {})
+        self.discovery.peers.update({
+            node_id: replace(peer) for node_id, peer in (known or {}).items()
+            if self.verify_announce(peer.announce)
+        })
         await self.discovery.start()
 
         self.p2p = True
         self.running = True
-        self.started_at = time.time()
         # Establish the initial master (no-op seed when we're alone).
         await self.dlm.on_membership_change()
         log.info(
@@ -217,6 +236,36 @@ class Node:
             self.identity.cluster_id, self.identity.node_id,
             self.transport.port, self.root,
         )
+
+    def sign_announce(self, ann: discovery_mod.Announce) -> discovery_mod.Announce:
+        machine = self.ring.machine
+        ann = replace(ann, key=machine.public.fingerprint)
+        return replace(ann, signature=machine.sign(ann.signed_bytes()))
+
+    def verify_announce(self, ann: discovery_mod.Announce) -> bool:
+        return self.ring.verify(ann.key, ann.signed_bytes(), ann.signature)
+
+    def peer_at(self, host: str, port: int) -> tuple[str, str] | None:
+        found = [
+            p for p in self.discovery.peers.values()
+            if p.addr[0] == host and p.announce.dlm_port == port
+        ]
+        if not found:
+            return None
+        # A new session can take the port of one that ended moments ago and
+        # has not timed out yet.
+        latest = max(found, key=lambda p: p.first_seen).announce
+        return latest.node_id, latest.key
+
+    def key_of(self, node_id: str) -> str | None:
+        peer = self.discovery.peers.get(node_id) if self.discovery else None
+        return peer.announce.key if peer else None
+
+    async def on_frame(self, msg: dict) -> None:
+        if msg.get("type") in messages_mod.FRAME_TYPES:
+            await self.board.on_frame(self, msg)
+        else:
+            await self.dlm.on_message(msg)
 
     def p2p_members(self) -> dict[str, tuple[str, int, str, int]]:
         """Live p2p-capable peers as {node_id: (host, port, hostname, pid)}."""
@@ -236,6 +285,8 @@ class Node:
             return
         try:
             await self.dlm.on_membership_change()
+            if event == "join":
+                await self.board.met(self, peer.announce.node_id)
             if event == "leave":
                 count = await self.dlm.purge_node(peer.announce.node_id)
                 if count:
@@ -261,12 +312,20 @@ class Node:
                 self.identity, cluster_id=cluster_id, project_root=root,
                 node_id=f"~{cluster_mod.make_node_id()}",
             ))
+            guest.ring = keys_mod.KeyRing(root, self.ring.machine)
+            guest.board = self.board
             await guest.start_p2p(known)
             # The master ignores requests from a node it has not heard of.
             await asyncio.sleep(GUEST_SETTLE_S)
             self.guests[cluster_id] = guest
-            log.info("joined %s to edit a file there", root)
+            log.info("joined %s as a guest", root)
             return guest
+
+    def open_clusters(self) -> set[str]:
+        """Other projects that some session has open."""
+        return {
+            *(p.announce.cluster_id for p in self.discovery.others.values()), *self.guests,
+        }
 
     async def nodes_for(self, full: Path) -> list[Node]:
         """The nodes to lock a file with: one per project it lies in that
@@ -275,8 +334,7 @@ class Node:
         if not self.p2p or self.discovery is None:
             return [self]
         nodes = [self] if full.is_relative_to(self.root) else []
-        open_clusters = {p.announce.cluster_id for p in self.discovery.others.values()}
-        open_clusters.update(self.guests)
+        open_clusters = self.open_clusters()
         for folder in full.parents:
             try:
                 cluster_id = cluster_mod.tree_cluster_id(folder)
@@ -754,6 +812,15 @@ class Node:
             {"node_id": p.announce.node_id, "hostname": p.announce.hostname, "addr": p.addr[0]}
             for p in self.discovery.others.values()
             if p.announce.project == self.root.name
+        ]
+
+    def untrusted(self) -> list[dict]:
+        """Sessions ignored because their machine's key is not in the project."""
+        if self.discovery is None:
+            return []
+        return [
+            {"node_id": p.announce.node_id, "hostname": p.announce.hostname, "addr": p.addr[0]}
+            for p in self.discovery.untrusted.values()
         ]
 
     async def on_peer_event(self, peer: discovery_mod.Peer, event: str) -> None:

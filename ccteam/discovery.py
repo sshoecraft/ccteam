@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 
 
 MAGIC = "CLTM"
-VERSION = 1
+VERSION = 2  # 2: signed
 MULTICAST_GROUP = "239.66.83.2"
 ANNOUNCE_INTERVAL_S = 2.0
 PEER_TIMEOUT_S = 6.0
@@ -61,6 +61,15 @@ class Announce:
     tree: str = ""  # cluster.tree_id of the project directory
     direct: bool = False  # sent to this host, not to the multicast group
     addr: str = ""  # original sender, when repeated for another network
+    key: str = ""  # fingerprint of the sender's machine key
+    signature: str = ""
+
+    def signed_bytes(self) -> bytes:
+        """Everything but what changes when the packet is repeated."""
+        return json.dumps([
+            self.cluster_id, self.node_id, self.hostname, self.pid, self.nats_url,
+            self.sent_at, self.dlm_port, self.project, self.tree, self.key,
+        ]).encode("utf-8")
 
     def to_bytes(self) -> bytes:
         return json.dumps({
@@ -77,6 +86,8 @@ class Announce:
             "tree": self.tree,
             "direct": self.direct,
             "addr": self.addr,
+            "key": self.key,
+            "signature": self.signature,
         }).encode("utf-8")
 
     @classmethod
@@ -100,6 +111,8 @@ class Announce:
                 tree=str(obj.get("tree", "")),
                 direct=bool(obj.get("direct", False)),
                 addr=str(obj.get("addr", "")),
+                key=str(obj.get("key", "")),
+                signature=str(obj.get("signature", "")),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -165,6 +178,8 @@ class Discovery:
         project: str = "",
         tree: str = "",
         remote_hosts: list[str] | None = None,
+        sign: Callable[[Announce], Announce] | None = None,
+        verify: Callable[[Announce], bool] | None = None,
     ) -> None:
         self.cluster_id = cluster_id
         self.node_id = node_id
@@ -176,6 +191,8 @@ class Discovery:
         self.project = project
         self.tree = tree
         self.remote_hosts = list(remote_hosts or [])
+        self.sign = sign
+        self.verify = verify
         self.multicast_group = multicast_group
         self.announce_interval_s = announce_interval_s
         self.peer_timeout_s = peer_timeout_s
@@ -184,7 +201,15 @@ class Discovery:
         # Sessions in every other cluster: who to join when we edit a file
         # in their project.
         self.others: dict[str, Peer] = {}
+        # Sessions that claim to be in our cluster from a machine whose key
+        # is not in the project. Shown, otherwise ignored.
+        self.untrusted: dict[str, Peer] = {}
+        # When each departed peer last announced; a recording of it does not
+        # bring it back.
+        self.departed: dict[str, float] = {}
         self.running = False
+        # Announce times only move forward, also when the clock is set back.
+        self.clock_base = time.time() - time.monotonic()
 
         self.transport: asyncio.DatagramTransport | None = None
         self.send_sock: socket.socket | None = None
@@ -266,7 +291,21 @@ class Discovery:
                 first_seen=known.first_seen if known else now,
             )
             return
+        if self.verify is not None and not self.verify(ann):
+            if ann.node_id not in self.untrusted:
+                log.warning(
+                    "ignoring %s on %s: its machine's key is not in the project (yet)",
+                    ann.node_id, ann.hostname,
+                )
+            self.untrusted[ann.node_id] = Peer(
+                announce=ann, addr=addr, last_seen=now, first_seen=now,
+            )
+            return
+        self.untrusted.pop(ann.node_id, None)
         existing = self.peers.get(ann.node_id)
+        last = existing.announce.sent_at if existing else self.departed.get(ann.node_id, 0.0)
+        if ann.sent_at <= last:
+            return
         if existing is None:
             peer = Peer(announce=ann, addr=addr, last_seen=now, first_seen=now)
             self.peers[ann.node_id] = peer
@@ -288,17 +327,18 @@ class Discovery:
                 log.exception("peer handler failed for event=%s", event)
 
     def build_announce(self) -> Announce:
-        return Announce(
+        ann = Announce(
             cluster_id=self.cluster_id,
             node_id=self.node_id,
             hostname=self.hostname,
             pid=self.pid,
             nats_url=self.nats_url,
-            sent_at=time.time(),
+            sent_at=self.clock_base + time.monotonic(),
             dlm_port=self.dlm_port,
             project=self.project,
             tree=self.tree,
         )
+        return self.sign(ann) if self.sign is not None else ann
 
     async def announce_loop(self) -> None:
         loop = asyncio.get_running_loop()
@@ -365,9 +405,11 @@ class Discovery:
             ]
             for node_id in stale:
                 peer = self.peers.pop(node_id)
+                self.departed[node_id] = peer.announce.sent_at
                 log.info("peer left (timeout): %s", node_id)
                 asyncio.create_task(self.fire(peer, "leave"))
-            self.others = {
-                node_id: peer for node_id, peer in self.others.items()
-                if now - peer.last_seen <= self.peer_timeout_s
-            }
+            for table in (self.others, self.untrusted):
+                for node_id in [
+                    n for n, p in table.items() if now - p.last_seen > self.peer_timeout_s
+                ]:
+                    del table[node_id]

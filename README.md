@@ -59,7 +59,9 @@ Run the installer on every machine, as the user who runs Claude Code:
 ./install.sh
 ```
 
-It installs the Python package and the Claude Code plugin. ccenv must be
+It installs the Python package and the Claude Code plugin, and adds a short
+marked section to `~/.claude/CLAUDE.md` on answering ccteam messages
+([its text](scripts/claude_section.md)). ccenv must be
 installed first, because ccteam uses its `ccenvmcp` package. Re-run it to
 upgrade. Restart any open sessions afterwards.
 
@@ -120,6 +122,9 @@ Exposed to Claude via the MCP server:
 | `recent_changes` | Overlay events filtered by path |
 | `checkpoint` | Take a new checkpoint, rotate the stream |
 | `force_claim` | Preempt a held lock; logged with audit trail |
+| `publish` | Send a message to a topic, one session, or another project |
+| `subscribe` / `unsubscribe` | Choose topics to receive |
+| `inbox` | Recent messages |
 | `verify` | Rehash local files, report drift |
 | `resync` | Overwrite a local file with cluster's authoritative content |
 
@@ -175,6 +180,25 @@ including the auto-claim Edit/Write hooks.
 
 See [docs/shared-dlm.md](docs/shared-dlm.md) for the protocol, election,
 and failover details.
+
+## Messages between sessions
+
+Sessions can talk to each other, on one machine or several. Ask Claude to
+"tell the other sessions the config moved" or "ask the session on the Mac
+whether it is done with node.py". Messages arrive by themselves and wake a
+session that is idle. From a shell:
+
+```bash
+ccteam publish "the config moved to etc/"            # everyone in the project
+ccteam publish "build is green" --topic builds       # sessions subscribed to it
+ccteam inbox
+```
+
+A message comes from another Claude session, not from you, and says so.
+
+Locks and messages are encrypted between machines. Each machine makes its own
+key and puts only the public half in the project's `.ccteam/nodes/`; there is
+nothing to set up. See [docs/messaging.md](docs/messaging.md).
 
 ## Checkpoints
 
@@ -254,6 +278,7 @@ poorly) and leave the "many branches, deliberate isolation" case to git
 ## Docs
 
 - [docs/architecture.md](docs/architecture.md) — module-by-module design
+- [docs/messaging.md](docs/messaging.md) — messages, waking sessions, machine keys
 - [docs/protocol.md](docs/protocol.md) — wire formats, subject layout,
   KV schema
 - [docs/operator.md](docs/operator.md) — running NATS, configuration,

@@ -8,6 +8,16 @@
             "command": "ccteam session-start"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ccteam hook wait",
+            "asyncRewake": true,
+            "timeout": 604800
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -28,6 +38,18 @@
           {
             "type": "command",
             "command": "ccteam hook post"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ccteam hook wait",
+            "asyncRewake": true,
+            "timeout": 604800
           }
         ]
       }

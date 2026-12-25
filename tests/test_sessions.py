@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -26,14 +27,15 @@ REPO = Path(__file__).resolve().parents[1]
 PORT = 20000 + os.getpid() % 10000
 
 PARENT = """
-import json, subprocess, sys
+import json, os, subprocess, sys
 server = subprocess.Popen([sys.executable, "-m", "ccteam.mcp_server"],
                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                           stderr=open(sys.argv[1], "w"))
 for line in sys.stdin:
     req = json.loads(line)
     r = subprocess.run(["sh", "-c", f"{sys.executable} -m ccteam.cli {req['args']}; exit $?"],
-                       input=req["stdin"], capture_output=True, text=True, cwd=req["cwd"])
+                       input=req["stdin"], capture_output=True, text=True, cwd=req["cwd"],
+                       env={**os.environ, **req["env"]})
     print(json.dumps([r.returncode, r.stdout, r.stderr]), flush=True)
 server.stdin.close()
 server.wait(10)
@@ -44,16 +46,23 @@ class Session:
     def __init__(self, base: Path, name: str, env: dict, root: Path,
                  prefix: tuple = ()) -> None:
         self.root = root
-        self.env = env
+        # As Claude Code sets it: its own for every session.
+        self.env = env = {"CLAUDE_CODE_SESSION_ID": str(uuid.uuid4()), **env}
         self.log = base / f"{name}.log"
         self.proc = subprocess.Popen(
             [*prefix, sys.executable, "-c", PARENT, str(self.log)], cwd=self.root, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
+        # Until its own server is up, a command would find another session's.
+        deadline = time.monotonic() + 15
+        while not list((base / ".ccteam" / "runtime").glob(f"*-{self.proc.pid}.sock")):
+            assert time.monotonic() < deadline, self.log.read_text()
+            time.sleep(0.05)
 
-    def run(self, args: str, stdin: str = "", cwd: Path | None = None) -> tuple[int, str, str]:
+    def run(self, args: str, stdin: str = "", cwd: Path | None = None,
+            env: dict | None = None) -> tuple[int, str, str]:
         self.proc.stdin.write(json.dumps(
-            {"args": args, "stdin": stdin, "cwd": str(cwd or self.root)}) + "\n")
+            {"args": args, "stdin": stdin, "cwd": str(cwd or self.root), "env": env or {}}) + "\n")
         self.proc.stdin.flush()
         return tuple(json.loads(self.proc.stdout.readline()))
 
@@ -86,8 +95,10 @@ def make_session():
     for root in (base / "proj", base / "copy" / "proj", base / "elsewhere"):
         (root / "sub").mkdir(parents=True)
         (root / "sub" / "Makefile").touch()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CCTEAM_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("CCTEAM_") and k != "CLAUDE_CODE_SESSION_ID"}
     env["HOME"] = str(base)
+    env["CLAUDE_CODE_ENTRYPOINT"] = "cli"
     # Off the real port, away from real sessions; and a fixed dlm_port, as
     # a machine behind a firewall sets it. Neither says who shares files.
     env["CCTEAM_DISCOVERY_PORT"], env["CCTEAM_DLM_PORT"] = str(PORT), "17613"
@@ -95,8 +106,10 @@ def make_session():
     env["PYTHONPATH"] = os.pathsep.join(paths)
     sessions: list[Session] = []
 
-    def make(root: str = "proj") -> Session:
-        sessions.append(Session(base, f"s{len(sessions)}", env, base / root))
+    def make(root: str = "proj", continues: Session | None = None) -> Session:
+        same = {} if continues is None else {
+            "CLAUDE_CODE_SESSION_ID": continues.env["CLAUDE_CODE_SESSION_ID"]}
+        sessions.append(Session(base, f"s{len(sessions)}", {**env, **same}, base / root))
         return sessions[-1]
 
     yield make
@@ -248,3 +261,10 @@ async def test_unreachable_lock_master_does_not_stop_edits(tmp_path, capsys) -> 
         await server.stop()
         await transport.stop()
         path.parent.rmdir()
+
+
+@pytest.mark.parametrize("args", [["hook", "from-a-newer-plugin"], ["nonsense"], ["hook"]])
+def test_command_it_does_not_know_never_exits_2(args, capsys) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        cli.build_parser().parse_args(args)
+    assert stopped.value.code == 64

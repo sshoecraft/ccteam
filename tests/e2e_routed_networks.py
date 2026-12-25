@@ -50,7 +50,8 @@ def main() -> int:
     base = Path(tempfile.mkdtemp(prefix="ct-", dir="/tmp"))
     root = base / "proj"
     root.mkdir()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CCTEAM_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("CCTEAM_") and k != "CLAUDE_CODE_SESSION_ID"}
     env["HOME"] = str(base)
     env["PYTHONPATH"] = os.pathsep.join([str(REPO)] + [p for p in sys.path if p])
 

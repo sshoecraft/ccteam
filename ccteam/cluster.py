@@ -5,8 +5,9 @@ bits of entropy, plenty for collision avoidance across developer
 machines). May be overridden via config. Sessions that coordinate without
 NATS also hash in the root directory's inode number: see ``tree_id``.
 
-Node ID: per-process identifier, stable for the life of the Claude Code
-session: {hostname}-{pid}-{rand4}.
+Node ID: {hostname}-{session}-{rand4}. The last part is new each time the MCP
+server starts. What precedes it names the Claude Code session, and stays the
+same when the server is reconnected or the session is closed and continued.
 """
 from __future__ import annotations
 
@@ -60,11 +61,17 @@ def tree_cluster_id(root: Path) -> str:
 def make_node_id() -> str:
     """Generate a unique node ID for this process.
 
-    Format: `{shorthost}-{pid}-{hex4}`. The random suffix disambiguates
-    in case PIDs recycle within a single host lifetime.
+    The random part keeps a restarted server apart from the one before it:
+    peers must drop that one's locks, and not take it for a replay.
     """
     shorthost = socket.gethostname().split(".", 1)[0]
-    return f"{shorthost}-{os.getpid()}-{secrets.token_hex(2)}"
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").split("-", 1)[0]
+    return f"{shorthost}-{session or os.getpid()}-{secrets.token_hex(2)}"
+
+
+def session_of(node_id: str) -> str:
+    """The part of a node ID that names the session, also for a guest's."""
+    return node_id.lstrip("~").rsplit("-", 1)[0]
 
 
 def make_identity(root: Path, cluster_override: str | None = None) -> Identity:

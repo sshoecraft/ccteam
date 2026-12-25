@@ -26,6 +26,11 @@ from typing import Any, Awaitable, Callable
 
 log = logging.getLogger(__name__)
 
+EMPTY_RESPONSE = "empty response"
+
+# Longest line either side accepts; an inbox can run to hundreds of kilobytes.
+MAX_LINE = 16 * 1024 * 1024
+
 
 def runtime_dir() -> Path:
     base = Path.home() / ".ccteam" / "runtime"
@@ -90,15 +95,21 @@ def own_session_socket() -> Path | None:
     return None
 
 
+def is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # another user's
+    return True
+
+
 def remove_dead_sockets() -> None:
     """Delete sockets left behind by sessions that were killed."""
     for path in host_sockets():
-        try:
-            os.kill(session_pid_of(path), 0)
-        except ProcessLookupError:
+        if not is_alive(session_pid_of(path)):
             path.unlink(missing_ok=True)
-        except PermissionError:
-            pass  # alive, another user's
 
 
 @dataclass
@@ -138,7 +149,7 @@ class Server:
                     f"Could not remove stale socket {self.socket_path}: {exc}"
                 ) from exc
         self.server = await asyncio.start_unix_server(
-            self.handle_client, path=str(self.socket_path),
+            self.handle_client, path=str(self.socket_path), limit=MAX_LINE,
         )
         os.chmod(self.socket_path, 0o600)
         self.inode = self.socket_path.stat().st_ino
@@ -190,14 +201,14 @@ class Server:
 
 async def call(socket_path: Path, command: str, **args: Any) -> Response:
     """Client helper: send one request, read one response, return it."""
-    reader, writer = await asyncio.open_unix_connection(str(socket_path))
+    reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=MAX_LINE)
     try:
         payload = json.dumps({"command": command, "args": args}) + "\n"
         writer.write(payload.encode("utf-8"))
         await writer.drain()
         line = await reader.readline()
         if not line:
-            return Response(ok=False, data={}, error="empty response")
+            return Response(ok=False, data={}, error=EMPTY_RESPONSE)
         obj = json.loads(line.decode("utf-8"))
         return Response(
             ok=bool(obj.get("ok")),

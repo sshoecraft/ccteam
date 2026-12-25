@@ -9,7 +9,7 @@
 ```json
 {
   "magic": "CLTM",
-  "version": 1,
+  "version": 2,
   "cluster_id": "<16 hex chars>",
   "node_id": "<hostname>-<pid>-<hex4>",
   "hostname": "<full hostname>",
@@ -20,7 +20,9 @@
   "project": "<project directory name>",
   "tree": "<inode number of the project directory>",
   "direct": false,
-  "addr": ""
+  "addr": "",
+  "key": "<fingerprint of the machine key>",
+  "signature": "<Ed25519, over all fields but direct and addr>"
 }
 ```
 
@@ -33,6 +35,20 @@ other; networks that pass multicast one way only are common.
 Receivers filter by `cluster_id` (must match their own) and ignore self-
 echoes (matching `node_id`). Without NATS, `cluster_id` is
 `sha1("<project>:<tree>")[:16]`. Announce interval: 2 s. Peer timeout: 6 s.
+
+## Frames between sessions (TCP)
+
+A 4-byte length, then JSON:
+
+```json
+{"from": "<node_id>", "key": "<fingerprint>", "to": "<node_id>",
+ "number": 17, "nonce": "<base64>", "body": "<base64>"}
+```
+
+`body` is the message proper, encrypted with ChaCha20-Poly1305 under the two
+machines' shared key; the other fields but `nonce` are authenticated with it.
+Lock messages are listed in `shared-dlm.md`. The others are `message`,
+`message_ack`, `history_req` and `history`.
 
 ## NATS resources (per cluster)
 
@@ -132,7 +148,9 @@ because a lock belongs to the session whose server took it.
 project root, so the lock key does not depend on the hook's directory.
 
 Line-delimited JSON: one request object, newline, response object,
-newline. Commands: `claim`, `release`, `status`, `peers`.
+newline. Commands: `claim`, `release`, `force_claim`, `status`, `peers`,
+`verify`, `resync`, `publish`, `inbox`, and for the waiting hook
+`wait_messages` and `messages_read`.
 
 Request:
 

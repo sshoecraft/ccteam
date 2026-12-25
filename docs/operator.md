@@ -56,13 +56,17 @@ Environment variables (all `CCTEAM_*`):
 
 ## Installing the plugin
 
-`./install.sh` installs the package and the plugin. The plugin comes from this
-repository's own marketplace manifest (`.claude-plugin/marketplace.json`).
+`./install.sh` installs the package and the plugin. The plugin is
+copied to `~/.local/share/ccteam/marketplace` and installed from there. Claude
+Code reads a plugin from a local marketplace's folder live, so registering
+this repository itself would run every edit made here in all sessions.
 
 The plugin wires:
 - MCP server `ccteam` (stdio, `ccteam-mcp`)
 - PreToolUse hook on `Edit|Write|NotebookEdit|MultiEdit` → `ccteam hook pre`
 - PostToolUse hook on the same matchers → `ccteam hook post`
+- SessionStart and Stop hooks → `ccteam hook wait`, in the background, for
+  messages from other sessions
 
 `ccteam-mcp` and `ccteam` must be on the `PATH` Claude Code runs with; the
 installer puts them in `~/.local/bin` and says so if that is missing.
@@ -147,6 +151,10 @@ are excluded. Linux inotify has a per-user watch limit (default 8192)
 
 ## Troubleshooting
 
+- `peers` lists a session under `not_admitted` → its machine's key is not
+  visible in the project's `.ccteam/nodes/`. The first time a machine opens a
+  project over NFS this can last up to a minute. If it stays, that machine
+  cannot write to the project; its own `status` shows `key_problem`.
 - `peers` returns empty after startup → check multicast: `tcpdump -i any
   udp port 7500`. LAN may block multicast; run with
   `CCTEAM_DISCOVERY_PORT=<port>` to try a different port or use a

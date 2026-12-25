@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.11.3 — Messages between sessions
+
+Continues after 0.11.2 was installed.
+
+- A message or reply reaches a session that has reconnected or was closed and
+  continued since. Its ID changed each time, and what was sent to the old one
+  failed. IDs now carry the part of Claude Code's session ID that stays.
+- Works together with 0.11.2; the improvement is on the sending side.
+
+## 0.11.2 — Messages between sessions
+
+Continues after 0.11.1 was installed.
+
+- `install.sh` puts ccteam's own section in `~/.claude/CLAUDE.md`: reply to a
+  ccteam message only when it asks for one. A general rule that every message
+  gets a reply would have each session answer every broadcast, and then each
+  answer. Only the text between ccteam's markers is ever changed.
+- The installed plugin takes its version from `VERSION`.
+- Publishing reports under `not_listening` the sessions that have a message
+  but will not see it unless they look. Such a session was opened before the
+  plugin had its message hook, and was reported as delivered to.
+- A session that cannot be woken says so to its user, with the remedy
+  (`/reload-plugins`), and gets its messages when it edits a file.
+- A message is presented as a colleague's request. Told only that it did not
+  come from the user, sessions refused harmless requests.
+
+## 0.11.1 — Messages between sessions
+
+Continues after 0.11.0 was installed.
+
+- `install.sh` installs the plugin from a copy in `~/.local/share/ccteam`, and
+  checks that Claude Code uses it. Since 0.8.0 it registered the source
+  directory, which Claude Code reads live: edits to the hooks ran at once in
+  every session on every machine sharing the directory. A new hook met an
+  installed command that did not know it, whose usage error exits with 2, the
+  code that wakes a session, and so sessions were woken in a loop.
+- A command line `ccteam` does not understand exits with 64, never 2.
+
+## 0.11.0 — Messages between sessions
+
+- Sessions can send each other messages, on one machine or several: to a
+  topic, to one session, or to another open project. Tools `publish`,
+  `subscribe`, `unsubscribe` and `inbox`, and commands `ccteam publish` and
+  `ccteam inbox`. A message wakes an idle session.
+- Each machine has its own key. Announces are signed and everything between
+  sessions is encrypted, locks included. Anyone on the network could take or
+  force a lock before. Public keys go in the project's `.ccteam/nodes/`, which
+  is kept out of git. Needs the `cryptography` package.
+- A session that takes over the port of one that just ended is no longer cut
+  off until the old one times out.
+- Sessions must all run 0.11.0 to see each other.
+
 ## 0.10.0 — Locks across projects
 
 - A session that edits a file in another session's project locks it with the

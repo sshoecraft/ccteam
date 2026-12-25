@@ -18,10 +18,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 from . import local_ipc
+from . import messages
 from . import project_root as project_root_mod
 
 
@@ -50,6 +53,8 @@ def extract_paths_from_tool_input(tool_name: str, tool_input: dict) -> list[str]
 
 
 HOOK_CLAIM_TIMEOUT_MS = 5_000
+# How long the waiting hook looks for its session's MCP server.
+SERVER_START_S = 120
 
 
 def format_block_message(path: str, data: dict) -> str:
@@ -106,7 +111,28 @@ async def hook_posttooluse(payload: dict, socket_path: Path) -> int:
             await local_ipc.call(socket_path, "release", path=absolute(path))
         except (FileNotFoundError, ConnectionRefusedError):
             pass
+    if paths:
+        await deliver_to_deaf_session(socket_path)
     return 0
+
+
+async def deliver_to_deaf_session(socket_path: Path) -> None:
+    """Edits are the one occasion where a session opened before the waiting
+    hook existed runs us, so messages are handed over then."""
+    try:
+        resp = await local_ipc.call(socket_path, "wait_messages", fallback=True)
+        if not resp.ok or not resp.data.get("ids"):
+            return
+        print(json.dumps({
+            "systemMessage": messages.NOT_LISTENING,
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse", "additionalContext": resp.data["text"],
+            },
+        }))
+        sys.stdout.flush()
+        await local_ipc.call(socket_path, "messages_read", ids=resp.data["ids"])
+    except (OSError, ValueError):
+        pass
 
 
 def absolute(path: str) -> str:
@@ -208,7 +234,56 @@ async def cmd_resync(args: argparse.Namespace) -> int:
     return await run_command(args, "resync", path=absolute(args.path))
 
 
+async def cmd_publish(args: argparse.Namespace) -> int:
+    return await run_command(
+        args, "publish", text=args.text, topic=args.topic, to=args.to,
+        project=args.project, reply_to=args.reply_to, wants_reply=args.wants_reply,
+    )
+
+
+async def cmd_inbox(args: argparse.Namespace) -> int:
+    return await run_command(args, "inbox", topic=args.topic)
+
+
+async def hook_wait() -> int:
+    """Pass messages from other sessions to Claude.
+
+    Claude Code runs this in the background when a turn ends and when a
+    session starts. Exit code 2 hands our stderr to Claude, waking the
+    session if it is idle. In a headless run Claude Code waits for this
+    before it exits, so there it only looks and never waits.
+    """
+    block = not os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+    session: int | None = None
+    give_up = time.monotonic() + SERVER_START_S
+    while True:
+        socket_path = local_ipc.own_session_socket()
+        if socket_path is not None:
+            session = local_ipc.session_pid_of(socket_path)
+            give_up = time.monotonic() + SERVER_START_S
+            try:
+                resp = await local_ipc.call(socket_path, "wait_messages", block=block)
+                if resp.ok and resp.data.get("ids"):
+                    sys.stderr.write(resp.data["text"])
+                    sys.stderr.flush()
+                    await local_ipc.call(socket_path, "messages_read", ids=resp.data["ids"])
+                    return 2
+                closing = resp.data.get("closing") or resp.error == local_ipc.EMPTY_RESPONSE
+                if not closing:
+                    return 0
+            except (OSError, ValueError):
+                pass
+        # The server is not up yet, or is being replaced by a reconnect.
+        if not block or time.monotonic() > give_up:
+            return 0
+        if session is not None and not local_ipc.is_alive(session):
+            return 0
+        await asyncio.sleep(1)
+
+
 async def cmd_hook(args: argparse.Namespace) -> int:
+    if args.phase == "wait":
+        return await hook_wait()
     payload = load_hook_payload()
     if payload is None:
         print("hook mode requires a JSON payload on stdin", file=sys.stderr)
@@ -281,8 +356,17 @@ async def cmd_session_start(args: argparse.Namespace) -> int:
     return 0
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        """Exit with 64, not argparse's 2. From a hook, 2 tells Claude Code to
+        refuse the edit or wake the session, so a hook that does not match the
+        installed command would do that each time it ran."""
+        self.print_usage(sys.stderr)
+        self.exit(64, f"{self.prog}: error: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ccteam")
+    parser = Parser(prog="ccteam")
     parser.add_argument(
         "--session", type=int, metavar="PID", default=None,
         help="Claude Code process to act for, when several share this project",
@@ -309,8 +393,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_resync = sub.add_parser("resync", help="overwrite a local file with cluster's authoritative content")
     p_resync.add_argument("path")
 
+    p_publish = sub.add_parser("publish", help="send a message to other sessions")
+    p_publish.add_argument("text")
+    p_publish.add_argument("--topic", help="default: project, which every session receives")
+    p_publish.add_argument("--to", metavar="NODE", help="one session, by its node ID")
+    p_publish.add_argument("--project", metavar="DIR", help="send in another open project")
+    p_publish.add_argument("--reply-to", metavar="ID")
+    p_publish.add_argument("--wants-reply", action="store_true")
+
+    p_inbox = sub.add_parser("inbox", help="show recent messages")
+    p_inbox.add_argument("--topic")
+
     p_hook = sub.add_parser("hook", help="invoked by Claude Code hooks (reads stdin JSON)")
-    p_hook.add_argument("phase", choices=["pre", "post"])
+    p_hook.add_argument("phase", choices=["pre", "post", "wait"])
 
     sub.add_parser(
         "session-start",
@@ -331,6 +426,8 @@ def main() -> None:
         "force-claim": cmd_force_claim,
         "verify": cmd_verify,
         "resync": cmd_resync,
+        "publish": cmd_publish,
+        "inbox": cmd_inbox,
         "hook": cmd_hook,
         "session-start": cmd_session_start,
     }

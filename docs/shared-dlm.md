@@ -80,7 +80,7 @@ announces, and now carries each peer's `dlm_port`. No NATS is involved.
 
 ## Wire messages
 
-All frames are `{type, ...}`; replies correlate by `req_id` at the DLM
+All frames are `{type, ...}`, encrypted as `messaging.md` describes; replies correlate by `req_id` at the DLM
 layer (so a blocking claim waits on a future, not an open socket).
 
 - `LOCK_REQ` {req_id, path, mode, node_id, hostname, pid} → master

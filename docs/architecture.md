@@ -79,6 +79,8 @@ layers are backend-agnostic.
 | `dlm.py` | CAS-based lock table over NATS KV. Single-key-per-path, multi-holder value for SHARED. |
 | `p2p_transport.py` | Per-node TCP listener + best-effort send; length-prefixed JSON frames. Used only by the p2p backend. |
 | `p2p_dlm.py` | Broker-free election DLM (shared-filesystem). Lowest-node-ID master, request forwarding, failover via `TABLE_SYNC`. Mirrors the `dlm.DLM` surface. |
+| `keys.py` | Machine keys, the machines admitted to a project, and the encrypted transport between sessions. See `messaging.md`. |
+| `messages.py` | Topics, history and delivery of messages between sessions. |
 | `overlay.py` | Snapshot, diff compute, event publish, event apply, replay. |
 | `local_ipc.py` | Unix-socket JSON line protocol for hook ↔ server. |
 | `watcher.py` | Continuous filesystem watcher (`watchfiles`); publishes DIFF/CREATE/DELETE for edits that bypass Claude's tools (sed, redirects, git pull, etc). |
